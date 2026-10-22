@@ -9,10 +9,14 @@ from typing import Any, Dict, List, Optional, Union
 
 import yaml
 
-from .archive import validate_collection_name
+from .archive import (
+    _contents_entries,
+    _require_inside,
+    _resolve_contents_entry,
+    validate_collection_name,
+)
 from .bundle import (
     _atomic_replace,
-    _member_key,
     _within,
     iter_source_files,
     safe_relpath,
@@ -59,49 +63,6 @@ def _collection_name_from_path(path: str) -> str:
     return name
 
 
-def _resolve_contents_entry(base_dir: Path, archive_root: Path, raw: Any) -> Path:
-    """Resolve a README ``contents`` entry; refuse any that leave the archive.
-
-    ``raw`` comes from untrusted frontmatter, so it may not even be a string.
-    It must be a relative POSIX path with no ``..`` part, backslash or NUL, and
-    the joined path must still resolve (following symlinks) inside
-    ``archive_root``. Otherwise a hostile archive could pull any readable
-    ``.jsonl`` on the machine into the database. Paths the filesystem cannot
-    resolve (symlink loops, over-long names) fail closed as unsafe too.
-    """
-    unsafe = ValueError(f"unsafe contents path (must stay inside the archive): {raw!r}")
-    if not isinstance(raw, str):
-        raise unsafe
-    # Normalize like a bundle member name (``./a`` and ``a//b`` as 0.4.1 read
-    # them; ``a/`` is a directory entry), then validate. The bare ``.`` (from
-    # "", "." or "./") is the base directory itself, which callers ignore.
-    rel = _member_key(raw)
-    if rel != ".":
-        try:
-            safe_relpath(rel)
-        except ValueError:
-            raise unsafe from None
-    entry = base_dir / rel
-    if not _within(entry, archive_root):
-        raise unsafe
-    try:
-        # Callers probe the entry next; surface a probe failure here as unsafe
-        # instead of letting an OSError escape as a traceback.
-        entry.exists()
-    except (OSError, RuntimeError):
-        raise unsafe
-    return entry
-
-
-def _require_inside(path: Path, archive_root: Path) -> None:
-    """Refuse a README or schema file that resolves outside the archive."""
-    if not _within(path, archive_root):
-        raise ValueError(
-            "unsafe archive file path (must stay inside the archive): "
-            f"{path.name!r} in {path.parent.name!r}"
-        )
-
-
 def _is_media_asset_path(rel: Any) -> bool:
     """True if ``rel`` is a canonical POSIX path naming a file under ``media/``.
 
@@ -115,23 +76,6 @@ def _is_media_asset_path(rel: Any) -> bool:
     except ValueError:
         return False
     return len(parts) >= 2 and parts[0] == _MEDIA_DIRNAME
-
-
-def _contents_entries(frontmatter: Dict[str, Any], readme_path: Path) -> List[Any]:
-    """The ``contents`` list of a README's frontmatter.
-
-    Absent or null is an empty list; anything else that is not a list (a
-    number, a mapping, a bare string) is refused rather than iterated.
-    """
-    contents = frontmatter.get("contents")
-    if contents is None:
-        return []
-    if not isinstance(contents, list):
-        raise ValueError(
-            f"README contents must be a list, not {type(contents).__name__}: "
-            f"{readme_path}"
-        )
-    return contents
 
 
 # Internal call sites keep the old name; the rule itself lives in archive.py.
