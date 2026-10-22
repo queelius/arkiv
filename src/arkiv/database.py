@@ -209,6 +209,39 @@ class Database:
         if not self._has_column("_schema", "example"):
             self.conn.execute("ALTER TABLE _schema ADD COLUMN example TEXT")
             self.conn.commit()
+        self._migrate_timestamps()
+
+    def _migrate_timestamps(self) -> None:
+        """Rewrite `timestamp` into the 0.3 canonical form (spec section 6).
+
+        Runs once per database, on a writable open, marked by the `_metadata`
+        key `timestamp_form`. Each row is recomputed from the exact input
+        (`COALESCE(timestamp_original, timestamp)`), so the result matches a
+        fresh import; `timestamp_original` keeps that input unless it already
+        is the canonical form. A fresh database has no rows and is marked at
+        once. Read-only opens never reach this, so an old database keeps its
+        old order until the next convert or writable open.
+        """
+        if self.get_metadata_value("timestamp_form") is not None:
+            return
+        rows = self.conn.execute(
+            "SELECT id, COALESCE(timestamp_original, timestamp) FROM records "
+            "WHERE COALESCE(timestamp_original, timestamp) IS NOT NULL"
+        ).fetchall()
+        updates = []
+        for row_id, source in rows:
+            canonical, original = normalize_timestamp(source)
+            updates.append((canonical, original, row_id))
+        with self.conn:
+            self.conn.executemany(
+                "UPDATE records SET timestamp = ?, timestamp_original = ? "
+                "WHERE id = ?",
+                updates,
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO _metadata (key, value) "
+                "VALUES ('timestamp_form', '0.3')"
+            )
 
     def import_jsonl(
         self, path: Union[str, Path], collection: Optional[str] = None
@@ -281,7 +314,12 @@ class Database:
             )
         if timestamp is None:
             from datetime import datetime, timezone
-            timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            now = datetime.now(timezone.utc)
+            timestamp = (
+                f"{now.year:04d}-{now.month:02d}-{now.day:02d}"
+                f"T{now.hour:02d}:{now.minute:02d}:{now.second:02d}"
+                f".{now.microsecond:06d}Z"
+            )
         ts_norm, ts_orig = normalize_timestamp(timestamp)
         metadata_json = json.dumps(metadata) if metadata else None
         cursor = self.conn.execute(
@@ -620,7 +658,9 @@ class Database:
             return None
 
         meta = {row[0]: row[1] for row in rows}
-        if not meta:
+        # Other keys (fingerprint, counters, timestamp_form) are bookkeeping,
+        # not README text: without a README key there is no stored README.
+        if "readme_frontmatter" not in meta and "readme_body" not in meta:
             return None
 
         frontmatter = {}

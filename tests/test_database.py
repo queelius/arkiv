@@ -505,7 +505,8 @@ class TestInsertRecord:
     def test_insert_custom_timestamp(self, tmp_path):
         db = Database(tmp_path / "test.db")
         result = db.insert_record("test", "msg", timestamp="2026-01-01T00:00:00Z")
-        assert result["timestamp"] == "2026-01-01T00:00:00Z"
+        # Spec section 6: stored timestamps have six fraction digits.
+        assert result["timestamp"] == "2026-01-01T00:00:00.000000Z"
         db.close()
 
     def test_insert_append_semantics(self, tmp_path):

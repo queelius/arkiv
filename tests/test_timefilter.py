@@ -71,7 +71,8 @@ class TestBuildTimeFilter:
     def test_until_full_timestamp(self):
         clause, params = build_time_filter(until="2024-12-31T23:59:59Z")
         assert "timestamp <=" in clause
-        assert "2024-12-31T23:59:59Z" in params
+        # Spec section 6: bounds are normalized to the stored form.
+        assert "2024-12-31T23:59:59.000000Z" in params
 
     def test_both(self):
         clause, params = build_time_filter(since="2024-01-01", until="2024-12-31")
@@ -90,7 +91,7 @@ class TestBuildTimeFilter:
             build_time_filter(until="2024-13")
 
     def test_full_timestamp_since_bypasses_date_validation(self):
-        """Full timestamps (with T) skip strict date validation — they
+        """Full (zoned) timestamps skip strict date validation — they
         are compared lexicographically by SQLite."""
         clause, params = build_time_filter(since="2024-06-15T10:30:45Z")
-        assert "2024-06-15T10:30:45Z" in params
+        assert "2024-06-15T10:30:45.000000Z" in params

@@ -8,20 +8,75 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple, Union
 
 
+def canonical_timestamp(ts: Any) -> Optional[str]:
+    """The canonical UTC form of a zoned timestamp, or None if *ts* is not zoned.
+
+    Canonical is ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, rendered with explicit field
+    formatting (never ``isoformat()``) and parsed with ``strptime`` (never
+    ``fromisoformat``), so the accepted set and the output are the same on
+    every supported Python. "Zoned" means RFC 3339 date-time with three
+    relaxations: a space in place of ``T``, a fraction of 1 to 9 digits
+    (cut, not rounded, to 6), and a lowercase ``z``. Anything else (naive,
+    date-only, ISO basic format, ``+0500``, out-of-range fields, a year that
+    leaves 0001-9999 once converted to UTC) is not zoned.
+    """
+    if not isinstance(ts, str) or len(ts) < 20:
+        return None
+    # Work on a copy: normalize the separator and the Z.
+    s = ts
+    if s[10] == " ":
+        s = s[:10] + "T" + s[11:]
+    if s[-1] == "z":
+        s = s[:-1] + "Z"
+    # Zone: "Z" or +HH:MM / -HH:MM, found by position.
+    if s[-1] == "Z":
+        body, zone = s[:-1], "Z"
+    elif s[-6] in "+-" and s[-3] == ":":
+        body, zone = s[:-6], s[-6:]
+        if not (zone[1:3] + zone[4:6]).isascii():
+            return None
+    else:
+        return None
+    # Fraction: a "." at position 19 followed by 1+ ASCII digits.
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    if len(body) > 19:
+        frac = body[20:]
+        if body[19] != "." or not frac or not frac.isascii() or not frac.isdigit():
+            return None
+        body = body[:20] + frac[:6]
+        fmt += ".%f"
+    try:
+        dt = datetime.strptime(body + zone, fmt + "%z")
+        # strptime is lenient (unpadded fields, non-ASCII digits): require the
+        # date and time to read back exactly as written.
+        if body[:19] != (
+            f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}"
+            f"T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}"
+        ):
+            return None
+        u = dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    return (
+        f"{u.year:04d}-{u.month:02d}-{u.day:02d}"
+        f"T{u.hour:02d}:{u.minute:02d}:{u.second:02d}.{u.microsecond:06d}Z"
+    )
+
+
 def normalize_timestamp(ts: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     """Normalize a zoned ISO 8601 timestamp to canonical UTC.
 
     Returns ``(canonical, original_if_changed)``:
 
-    - A timestamp carrying a timezone (an offset like ``+05:00`` or a
-      trailing ``Z``) is converted to UTC and rendered with a ``Z`` suffix;
-      the exact original string is returned alongside it so callers can
-      preserve it losslessly.
+    - A timestamp carrying a timezone (see ``canonical_timestamp`` for the
+      accepted grammar) is converted to UTC and rendered as
+      ``YYYY-MM-DDTHH:MM:SS.ffffffZ``; the exact original string is returned
+      alongside it so callers can preserve it losslessly.
     - A naive (zoneless) timestamp cannot be normalized without assuming a
-      zone, so it is returned unchanged with ``original = None``.
-    - A timestamp already in canonical ``...Z`` form, an empty/None value,
-      or an unparseable string is returned unchanged with ``original =
-      None``.
+      zone, so it is returned unchanged with ``original = None``. So is a
+      date-only value, an empty/None value, or an unparseable string.
+    - A timestamp already in canonical form is returned unchanged with
+      ``original = None``.
 
     Normalizing the stored timestamp is what makes lexicographic ordering
     equal chronological ordering and makes ``--since``/``--until`` slices
@@ -29,17 +84,8 @@ def normalize_timestamp(ts: Optional[str]) -> Tuple[Optional[str], Optional[str]
     """
     if not ts or not isinstance(ts, str):
         return ts, None
-    # datetime.fromisoformat (3.8) does not accept a trailing 'Z'; it does
-    # accept explicit numeric offsets. Translate 'Z' to '+00:00' first.
-    parse_src = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
-    try:
-        dt = datetime.fromisoformat(parse_src)
-    except ValueError:
-        return ts, None
-    if dt.tzinfo is None:
-        return ts, None
-    canonical = dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-    if canonical == ts:
+    canonical = canonical_timestamp(ts)
+    if canonical is None or canonical == ts:
         return ts, None
     return canonical, ts
 

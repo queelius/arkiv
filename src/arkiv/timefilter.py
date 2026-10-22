@@ -8,7 +8,7 @@ import calendar
 import re
 from typing import List, Optional, Tuple
 
-from .record import normalize_timestamp
+from .record import canonical_timestamp, normalize_timestamp
 
 # YYYY, YYYY-MM, or YYYY-MM-DD
 _ISO_PREFIX_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
@@ -77,13 +77,22 @@ def increment_iso_prefix(value: str) -> str:
     return f"{year:04d}-{month:02d}-{day + 1:02d}"
 
 
+def _is_full_timestamp(value: str) -> bool:
+    """True if *value* is a zoned timestamp (spec section 6), not a date prefix.
+
+    Decided by the same grammar that normalizes stored timestamps, so a bound
+    is a full timestamp exactly when it would be stored in canonical form.
+    """
+    return canonical_timestamp(value) is not None
+
+
 def _validate_time_arg(name: str, value: str) -> None:
-    """Validate a --since/--until value. Full ISO 8601 timestamps (with T)
-    are accepted as-is; date prefixes are validated via _parse_iso_prefix."""
-    if "T" in value:
-        # Full timestamp: accept any non-empty string, SQLite will compare
-        # lexicographically. We do a minimal sanity check: at least YYYY prefix.
-        if not re.match(r"^\d{4}", value):
+    """Validate a --since/--until value. Zoned timestamps are accepted as-is
+    (they are normalized to the stored form); anything else must be a valid
+    date prefix, checked via _parse_iso_prefix."""
+    if _is_full_timestamp(value):
+        # Full timestamp: minimal sanity check, at least a YYYY prefix.
+        if not (value[:4].isascii() and value[:4].isdigit()):
             raise ValueError(
                 f"{name} must start with a 4-digit year: {value!r}"
             )
@@ -104,9 +113,10 @@ def build_time_filter(
 
     Args:
         since: Inclusive lower bound (records with timestamp >= since).
-        until: Upper bound. If it contains 'T' (full timestamp), uses
-               inclusive <= comparison. Otherwise treats as a date prefix
-               and uses exclusive < with increment_iso_prefix().
+        until: Upper bound. If it is a zoned timestamp (it is normalized to
+               the stored form), uses inclusive <= comparison. Otherwise
+               treats as a date prefix and uses exclusive < with
+               increment_iso_prefix().
 
     Returns:
         Tuple of (WHERE clause fragment, list of parameter values).
@@ -125,7 +135,7 @@ def build_time_filter(
 
     if until is not None:
         _validate_time_arg("until", until)
-        if "T" in until:
+        if _is_full_timestamp(until):
             clauses.append("(timestamp IS NULL OR timestamp <= ?)")
             params.append(normalize_timestamp(until)[0])
         else:
