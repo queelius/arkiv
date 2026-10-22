@@ -78,18 +78,19 @@ def increment_iso_prefix(value: str) -> str:
 
 
 def _is_full_timestamp(value: str) -> bool:
-    """True if *value* is a zoned timestamp (spec section 6), not a date prefix.
+    """True if *value* is a full timestamp rather than a date prefix.
 
-    Decided by the same grammar that normalizes stored timestamps, so a bound
-    is a full timestamp exactly when it would be stored in canonical form.
+    A zoned timestamp (spec section 6) is normalized to the stored form. A
+    naive one containing ``T`` keeps its 0.4 behavior: it passes through
+    unchanged and is compared as given, like the naive values stored.
     """
-    return canonical_timestamp(value) is not None
+    return canonical_timestamp(value) is not None or "T" in value
 
 
 def _validate_time_arg(name: str, value: str) -> None:
-    """Validate a --since/--until value. Zoned timestamps are accepted as-is
-    (they are normalized to the stored form); anything else must be a valid
-    date prefix, checked via _parse_iso_prefix."""
+    """Validate a --since/--until value. Full timestamps (zoned, or naive with
+    T) are accepted as-is; anything else must be a valid date prefix, checked
+    via _parse_iso_prefix."""
     if _is_full_timestamp(value):
         # Full timestamp: minimal sanity check, at least a YYYY prefix.
         if not (value[:4].isascii() and value[:4].isdigit()):
@@ -113,10 +114,10 @@ def build_time_filter(
 
     Args:
         since: Inclusive lower bound (records with timestamp >= since).
-        until: Upper bound. If it is a zoned timestamp (it is normalized to
-               the stored form), uses inclusive <= comparison. Otherwise
-               treats as a date prefix and uses exclusive < with
-               increment_iso_prefix().
+        until: Upper bound. If it is a full timestamp (zoned, normalized to
+               the stored form, or naive with 'T', used as given), uses
+               inclusive <= comparison. Otherwise treats as a date prefix
+               and uses exclusive < with increment_iso_prefix().
 
     Returns:
         Tuple of (WHERE clause fragment, list of parameter values).

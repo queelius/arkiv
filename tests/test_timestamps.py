@@ -288,6 +288,37 @@ class TestCanonicalForm:
         assert "<" in clause and "<=" not in clause
         assert params == ["2024-01-02"]
 
+    def test_naive_full_timestamp_bound_passes_through(self):
+        # Spec section 6: naive input keeps 0.4 behavior (compared as given).
+        clause, params = build_time_filter(since="2024-06-15T10:30:00")
+        assert params == ["2024-06-15T10:30:00"]
+        clause, params = build_time_filter(until="2024-06-15T10:30:00")
+        assert "<=" in clause
+        assert params == ["2024-06-15T10:30:00"]
+
+    def test_cli_accepts_naive_full_timestamp_bound(self, tmp_path):
+        import subprocess
+        import sys
+
+        src = tmp_path / "data.jsonl"
+        src.write_text(
+            '{"timestamp": "2023-06-01T00:00:00Z", "content": "old"}\n'
+            '{"timestamp": "2024-06-01T00:00:00Z", "content": "new"}\n'
+        )
+        db_path = tmp_path / "a.db"
+        out = tmp_path / "out"
+        for args in (
+            ["convert", str(src), str(db_path)],
+            ["convert", str(db_path), str(out), "--since", "2024-01-01T00:00:00"],
+        ):
+            r = subprocess.run(
+                [sys.executable, "-m", "arkiv.cli", *args],
+                capture_output=True,
+                text=True,
+            )
+            assert r.returncode == 0, r.stderr
+        assert len((out / "data.jsonl").read_text().strip().split("\n")) == 1
+
     def test_since_requires_year(self):
         with pytest.raises(ValueError):
             build_time_filter(since="T12:00:00")
