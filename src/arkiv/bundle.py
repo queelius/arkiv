@@ -233,6 +233,23 @@ def _collision_key(key: str) -> str:
     return unicodedata.normalize("NFC", key).casefold()
 
 
+def safe_relpath(raw: object) -> PurePosixPath:
+    """The one validator for a relative archive path.
+
+    Refuses a non-string, an empty or absolute value, a backslash or NUL, and
+    any empty, ``.`` or ``..`` component (``a//b``, ``./a``, ``a/..``,
+    ``a/``). The raw string's ``/``-split components are checked, since a
+    :class:`PurePosixPath` would silently collapse ``a//b`` and ``./a``.
+    Messages are the caller's: callers catch the :class:`ValueError` and
+    re-raise with their own text.
+    """
+    if not isinstance(raw, str) or not raw or "\\" in raw or "\0" in raw:
+        raise ValueError(f"invalid relative path: {raw!r}")
+    if raw.startswith("/") or any(c in ("", ".", "..") for c in raw.split("/")):
+        raise ValueError(f"invalid relative path: {raw!r}")
+    return PurePosixPath(raw)
+
+
 def bundle_format(path: PathLike) -> str:
     """Classify *path* as an arkiv container: ``"zip"``, ``"tar.gz"``,
     ``"jsonl.gz"``, ``"jsonl"``, or ``"dir"``.
@@ -421,10 +438,16 @@ def _atomic_replace(output: Path, suffix: str = "") -> Iterator[Path]:
 def _check_member_name(name: str) -> str:
     """Reject member names that are absolute, climb out of the archive, or
     hold a backslash or NUL (zipfile truncates a name at NUL)."""
-    p = PurePosixPath(name)
-    if not name or p.is_absolute() or ".." in p.parts or "\\" in name or "\0" in name:
+    if not name:
         raise ValueError(f"invalid bundle member name: {name!r}")
-    return _member_key(name)
+    key = _member_key(name)
+    # A tar ``./`` directory entry normalizes to the bare archive root.
+    if key != ".":
+        try:
+            safe_relpath(key)
+        except ValueError:
+            raise ValueError(f"invalid bundle member name: {name!r}") from None
+    return key
 
 
 def write_bundle(path: PathLike, members: Mapping[str, bytes]) -> None:

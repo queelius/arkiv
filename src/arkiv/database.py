@@ -4,12 +4,13 @@ import hashlib
 import json
 import sqlite3
 import time
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import yaml
 
-from .bundle import _atomic_replace, _within, iter_source_files
+from .archive import validate_collection_name
+from .bundle import _atomic_replace, _within, iter_source_files, safe_relpath
 from .record import Record, normalize_timestamp, parse_jsonl
 from .schema import (
     SchemaEntry,
@@ -18,8 +19,6 @@ from .schema import (
     discover_schema_from_metadata,
     merge_schema,
 )
-
-_UNSAFE_NAMES = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
 
 # Conventional subdirectory for binary assets referenced by file://media/...
 # URIs (SPEC 1.2). Its contents are carried through the database form as
@@ -65,12 +64,18 @@ def _resolve_contents_entry(base_dir: Path, archive_root: Path, raw: Any) -> Pat
     resolve (symlink loops, over-long names) fail closed as unsafe too.
     """
     unsafe = ValueError(f"unsafe contents path (must stay inside the archive): {raw!r}")
-    if not isinstance(raw, str) or "\\" in raw or "\0" in raw:
+    if not isinstance(raw, str):
         raise unsafe
-    posix = PurePosixPath(raw)
-    if posix.is_absolute() or ".." in posix.parts:
-        raise unsafe
-    entry = base_dir / raw
+    # A directory entry is written ``name/``; drop that one trailing slash.
+    rel = raw[:-1] if raw.endswith("/") else raw
+    # An empty entry names the base directory itself; callers ignore it (as
+    # in 0.4.1). A lone "/" is not empty: it is absolute and stays refused.
+    if raw != "":
+        try:
+            safe_relpath(rel)
+        except ValueError:
+            raise unsafe from None
+    entry = base_dir / rel
     if not _within(entry, archive_root):
         raise unsafe
     try:
@@ -99,12 +104,11 @@ def _is_media_asset_path(rel: Any) -> bool:
     ``..`` component, so ``media/../x``, ``media//x`` and ``./media/x`` are
     refused). It must also name at least one file below ``media/``.
     """
-    if not isinstance(rel, str) or "\\" in rel or "\0" in rel:
+    try:
+        parts = safe_relpath(rel).parts
+    except ValueError:
         return False
-    components = rel.split("/")
-    if any(c in ("", ".", "..") for c in components):
-        return False
-    return len(components) >= 2 and components[0] == _MEDIA_DIRNAME
+    return len(parts) >= 2 and parts[0] == _MEDIA_DIRNAME
 
 
 def _contents_entries(frontmatter: Dict[str, Any], readme_path: Path) -> List[Any]:
@@ -124,16 +128,8 @@ def _contents_entries(frontmatter: Dict[str, Any], readme_path: Path) -> List[An
     return contents
 
 
-def _validate_collection_name(name):
-    """Validate a collection name is safe for use as a file/directory name."""
-    if not isinstance(name, str) or not name or not name.strip():
-        raise ValueError(f"Collection name must be a non-empty string: {name!r}")
-    if "/" in name or "\\" in name:
-        raise ValueError(f"Collection name contains path separator: {name!r}")
-    if name.startswith("."):
-        raise ValueError(f"Collection name starts with dot: {name!r}")
-    if name.lower() in _UNSAFE_NAMES:
-        raise ValueError(f"Collection name is OS-reserved: {name!r}")
+# Internal call sites keep the old name; the rule itself lives in archive.py.
+_validate_collection_name = validate_collection_name
 
 
 def _allow_all(*_args: Any) -> int:
