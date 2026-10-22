@@ -1166,6 +1166,10 @@ class TestMalformedInputCleanErrors:
             "      type: {t: 1}\n"
             "      count: 1.5\n"
             "      values: [2024-01-01]\n"
+            "    kept:\n"
+            "      description: documented\n"
+            "      type: {t: 1}\n"
+            "      count: 1.5\n"
         )
         a = _archive(tmp_path / "a", schema=schema)
         r = run_arkiv("convert", str(a))
@@ -1176,9 +1180,12 @@ class TestMalformedInputCleanErrors:
         assert "description" not in keys["k"]
         assert keys["k"]["type"] == "string"
         assert keys["k"]["values"] == ["v"]
-        assert keys["gone"]["type"] == "string"
-        assert keys["gone"]["values"] == []
-        assert "description" not in keys["gone"]
+        # Spec section 3 (plan decision 11): a curated-only key with no
+        # valid description is undocumented, so it does not survive.
+        assert "gone" not in keys
+        assert keys["kept"]["type"] == "string"
+        assert keys["kept"]["values"] == []
+        assert keys["kept"]["description"] == "documented"
 
     def test_readme_md_directory_is_not_a_readme(self, tmp_path):
         a = tmp_path / "a"

@@ -467,7 +467,7 @@ class TestSchemaExample:
         keys = _keys(_reconvert(out, tmp_path / "out2"))
         assert "values" not in keys["id"] and keys["id"]["example"] == "id-0"
 
-    def test_curated_description_and_enum_values_survive(self, tmp_path):
+    def test_curated_description_survives_and_values_stay_live(self, tmp_path):
         out = _ids_archive(tmp_path, ["a", "b", "a"])
         (out / "schema.yaml").write_text(
             yaml.safe_dump(
@@ -487,7 +487,9 @@ class TestSchemaExample:
             )
         )
         keys = _keys(_reconvert(out, tmp_path / "out2"))
-        assert keys["id"]["values"] == ["a"]
+        # Spec section 3 (call 1): a curated `values` list no longer
+        # overrides the data's values; the description still survives.
+        assert keys["id"]["values"] == ["a", "b"]
         assert keys["id"]["description"] == "curated"
 
 

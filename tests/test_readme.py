@@ -1,7 +1,13 @@
 """Tests for arkiv.readme."""
 
 import pytest
-from arkiv.readme import Readme, split_frontmatter, parse_readme, save_readme
+from arkiv.readme import (
+    Readme,
+    split_frontmatter,
+    parse_readme,
+    render_readme,
+    save_readme,
+)
 
 
 class TestSplitFrontmatter:
@@ -178,3 +184,27 @@ class TestSaveReadme:
         path = tmp_path / "README.md"
         save_readme(r, path)
         assert path.read_text().endswith("\n")
+
+
+class TestRenderReadme:
+    @pytest.mark.parametrize(
+        "readme",
+        [
+            Readme(
+                frontmatter={"name": "T", "contents": [{"path": "a.jsonl"}]}, body="B"
+            ),
+            Readme(frontmatter={"name": "T"}, body=""),
+            Readme(frontmatter={}, body="Only body\n"),
+            Readme(),
+        ],
+    )
+    def test_render_readme_matches_save_readme(self, tmp_path, readme):
+        path = tmp_path / "README.md"
+        save_readme(readme, path)
+        assert path.read_bytes() == render_readme(readme).encode("utf-8")
+
+    def test_render_roundtrips_through_split(self):
+        r = Readme(frontmatter={"name": "T", "n": 1}, body="Body text\n")
+        fm, body = split_frontmatter(render_readme(r))
+        assert "name: T" in fm
+        assert body == "Body text\n"

@@ -1,14 +1,26 @@
 """Tests for arkiv.schema."""
 
 import json
+import warnings
+from pathlib import Path
+
 import pytest
+import yaml
+
+from arkiv.errors import ArkivWarning
+from arkiv.record import parse_jsonl
 from arkiv.schema import (
     discover_schema,
     SchemaEntry,
     CollectionSchema,
+    FieldEntry,
+    SchemaAccumulator,
     load_schema_yaml,
     save_schema_yaml,
+    render_schema_yaml,
     merge_schema,
+    merge_collection,
+    overlay_curated,
 )
 
 
@@ -275,9 +287,7 @@ class TestMergeSchema:
     def test_curated_description_applied(self):
         auto = {"role": SchemaEntry(type="string", count=100)}
         curated = {
-            "role": SchemaEntry(
-                type="string", count=0, description="Speaker identity"
-            )
+            "role": SchemaEntry(type="string", count=0, description="Speaker identity")
         }
         result = merge_schema(auto, curated)
         assert result["role"].description == "Speaker identity"
@@ -285,26 +295,22 @@ class TestMergeSchema:
         assert result["role"].count == 100
         assert result["role"].type == "string"
 
-    def test_curated_values_override_auto(self):
+    def test_curated_values_do_not_override_auto(self):
+        # Spec section 3 (call 1): values are live data, never curated.
         auto = {
             "role": SchemaEntry(
                 type="string", count=100, values=["user", "assistant", "system"]
             )
         }
         curated = {
-            "role": SchemaEntry(
-                type="string", count=0, values=["user", "assistant"]
-            )
+            "role": SchemaEntry(type="string", count=0, values=["user", "assistant"])
         }
         result = merge_schema(auto, curated)
-        # Curated values take precedence
-        assert result["role"].values == ["user", "assistant"]
+        assert result["role"].values == ["user", "assistant", "system"]
 
     def test_auto_values_used_when_curated_has_none(self):
         auto = {"role": SchemaEntry(type="string", count=100, values=["user"])}
-        curated = {
-            "role": SchemaEntry(type="string", count=0, description="Speaker")
-        }
+        curated = {"role": SchemaEntry(type="string", count=0, description="Speaker")}
         result = merge_schema(auto, curated)
         assert result["role"].values == ["user"]
 
@@ -343,10 +349,16 @@ class TestMergeSchema:
         r = merge_schema(auto, curated)["id"]
         assert r.example == "id-0" and r.description == "d"
 
-    def test_curated_only_key_keeps_curated_values(self):
-        curated = {"gone": SchemaEntry(type="string", count=5, values=["x"])}
+    def test_curated_only_key_with_description_is_kept_without_values(self):
+        # Spec section 3 (call 1): a curated-only key has no data, so its
+        # curated `values` are not carried; the description keeps it alive.
+        curated = {
+            "gone": SchemaEntry(
+                type="string", count=5, values=["x"], description="Old."
+            )
+        }
         r = merge_schema({}, curated)["gone"]
-        assert r.values == ["x"] and r.count == 0
+        assert r.values is None and r.count == 0 and r.description == "Old."
 
 
 class TestTypeFromFirstOccurrence:
@@ -392,3 +404,388 @@ class TestTypeFromFirstOccurrence:
         f.write_text('{"metadata": {"x": null}}\n')
         schema = discover_schema(f)
         assert schema["x"].type == "null"
+
+
+def _yaml_file(tmp_path, text):
+    path = tmp_path / "schema.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class TestCanonicalSchemaYaml:
+    def test_render_canonical_shape(self):
+        schemas = {
+            "email": CollectionSchema(
+                description="An RFC 2822 email message.",
+                uri="mail-memex://email/<message_id>",
+                record_count=2,
+                fields={"content": FieldEntry(count=2, description="Plain body.")},
+                metadata_keys={
+                    "folder": SchemaEntry(
+                        type="string",
+                        count=2,
+                        values=["inbox", "sent"],
+                        value_descriptions={"sent": "Sent by me.", "x": None},
+                    ),
+                    "message_id": SchemaEntry(type="string", count=2, example="<a@b>"),
+                },
+            )
+        }
+        loaded = yaml.safe_load(render_schema_yaml(schemas))
+        assert list(loaded) == ["email"]
+        assert loaded == {
+            "email": {
+                "description": "An RFC 2822 email message.",
+                "uri": "mail-memex://email/<message_id>",
+                "record_count": 2,
+                "fields": {"content": {"description": "Plain body.", "count": 2}},
+                "metadata_keys": {
+                    "folder": {
+                        "type": "string",
+                        "count": 2,
+                        "values": ["inbox", "sent"],
+                        "value_descriptions": {"sent": "Sent by me."},
+                    },
+                    "message_id": {
+                        "type": "string",
+                        "count": 2,
+                        "example": "<a@b>",
+                    },
+                },
+            }
+        }
+        assert list(loaded["email"]) == [
+            "description",
+            "uri",
+            "record_count",
+            "fields",
+            "metadata_keys",
+        ]
+
+    def test_render_omits_empty_curated_fields(self):
+        schemas = {
+            "c": CollectionSchema(
+                record_count=1,
+                description="",
+                fields={"uri": FieldEntry(count=0)},
+                metadata_keys={
+                    "k": SchemaEntry(
+                        type="string", count=1, value_descriptions={"a": None}
+                    )
+                },
+            )
+        }
+        loaded = yaml.safe_load(render_schema_yaml(schemas))
+        assert loaded == {
+            "c": {
+                "record_count": 1,
+                "metadata_keys": {"k": {"type": "string", "count": 1}},
+            }
+        }
+
+    def test_save_writes_rendered_text(self, tmp_path):
+        schemas = {"c": CollectionSchema(record_count=3, description="D")}
+        path = tmp_path / "schema.yaml"
+        save_schema_yaml(schemas, path)
+        assert path.read_text(encoding="utf-8") == render_schema_yaml(schemas)
+
+    def test_canonical_roundtrip(self, tmp_path):
+        schemas = {
+            "email": CollectionSchema(
+                description="D",
+                uri="u://x",
+                record_count=2,
+                fields={"content": FieldEntry(count=2, description="Body.")},
+                metadata_keys={
+                    "folder": SchemaEntry(
+                        type="string",
+                        count=2,
+                        values=["a"],
+                        description="Where.",
+                        value_descriptions={"a": "Alpha."},
+                    )
+                },
+            )
+        }
+        path = _yaml_file(tmp_path, render_schema_yaml(schemas))
+        got = load_schema_yaml(path)["email"]
+        assert got.description == "D" and got.uri == "u://x"
+        assert got.fields == {"content": FieldEntry(count=2, description="Body.")}
+        key = got.metadata_keys["folder"]
+        assert key.description == "Where."
+        assert key.value_descriptions == {"a": "Alpha."}
+
+    def test_values_are_live_not_curated(self):
+        auto = {"k": SchemaEntry(type="string", count=2, values=["a", "b"])}
+        curated = {"k": SchemaEntry(type="string", count=0, values=["x"])}
+        assert merge_schema(auto, curated)["k"].values == ["a", "b"]
+
+    def test_merge_carries_value_descriptions(self):
+        auto = {"k": SchemaEntry(type="string", count=2, values=["a"])}
+        curated = {
+            "k": SchemaEntry(
+                type="string", count=0, value_descriptions={"a": "A.", "gone": "G."}
+            )
+        }
+        assert merge_schema(auto, curated)["k"].value_descriptions == {
+            "a": "A.",
+            "gone": "G.",
+        }
+
+    def test_v02_values_migrate_to_value_descriptions(self, tmp_path):
+        path = _yaml_file(
+            tmp_path,
+            "c:\n  record_count: 2\n  metadata_keys:\n"
+            "    folder:\n      values: [inbox, sent]\n      description: D\n",
+        )
+        key = load_schema_yaml(path)["c"].metadata_keys["folder"]
+        assert key.value_descriptions == {"inbox": None, "sent": None}
+        assert key.description == "D"
+
+    def test_migration_keeps_existing_value_descriptions(self, tmp_path):
+        path = _yaml_file(
+            tmp_path,
+            "c:\n  metadata_keys:\n    k:\n      values: [1, a]\n"
+            "      value_descriptions: {a: Alpha.}\n",
+        )
+        key = load_schema_yaml(path)["c"].metadata_keys["k"]
+        assert key.value_descriptions == {"a": "Alpha.", "1": None}
+
+    def test_curated_only_key_needs_curation(self):
+        curated = {
+            "bare": SchemaEntry(type="string", count=3, values=["x"]),
+            "migrated": SchemaEntry(
+                type="string", count=3, value_descriptions={"x": None}
+            ),
+            "described": SchemaEntry(type="string", count=3, description="D"),
+            "valued": SchemaEntry(
+                type="string", count=3, value_descriptions={"x": "X."}
+            ),
+        }
+        merged = merge_schema({}, curated)
+        assert set(merged) == {"described", "valued"}
+        assert merged["described"].count == 0
+        assert merged["valued"].count == 0
+
+    def test_unrecognized_entry_warns(self, tmp_path):
+        path = _yaml_file(
+            tmp_path,
+            "scheme: mail-memex\ncounts: {email: 2}\n"
+            "kinds:\n  email: {uri: 'mail-memex://x'}\n",
+        )
+        with pytest.warns(ArkivWarning) as caught:
+            assert load_schema_yaml(path) == {}
+        messages = [str(w.message) for w in caught]
+        assert len(messages) == 3
+        for name in ("scheme", "counts", "kinds"):
+            assert any(repr(name) in m for m in messages)
+
+    def test_non_mapping_entry_warns(self, tmp_path):
+        path = _yaml_file(tmp_path, "good: {record_count: 1}\nbad: [1, 2]\n")
+        with pytest.warns(ArkivWarning, match="bad"):
+            loaded = load_schema_yaml(path)
+        assert list(loaded) == ["good"]
+
+    def test_recognized_entries_do_not_warn(self, tmp_path):
+        path = _yaml_file(tmp_path, "c: {description: D}\nd: {metadata_keys: {}}\n")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert set(load_schema_yaml(path)) == {"c", "d"}
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "uri: 3",
+            "fields: [1]",
+            "fields: {content: {description: 5}}",
+            "fields: {content: 7, bogus: {description: x}}",
+            "metadata_keys: {k: {value_descriptions: [a]}}",
+            "metadata_keys: {k: {value_descriptions: {a: 5}}}",
+        ],
+    )
+    def test_wrongly_typed_new_fields_dropped(self, tmp_path, body):
+        path = _yaml_file(tmp_path, "c:\n  record_count: 1\n  " + body + "\n")
+        c = load_schema_yaml(path)["c"]
+        assert c.uri is None
+        assert all(f.description is None for f in c.fields.values())
+        assert set(c.fields) <= {"content"}
+        assert all(not k.value_descriptions for k in c.metadata_keys.values())
+
+    def test_value_description_keys_are_strings(self, tmp_path):
+        path = _yaml_file(
+            tmp_path,
+            "c:\n  metadata_keys:\n    k:\n      value_descriptions: {1: One., 2.5: Half.}\n",
+        )
+        key = load_schema_yaml(path)["c"].metadata_keys["k"]
+        assert key.value_descriptions == {"1": "One.", "2.5": "Half."}
+
+
+class TestSchemaAccumulator:
+    def test_matches_discover_on_example_archive(self):
+        jsonl = Path(__file__).parent.parent / "examples" / "repos" / "repos.jsonl"
+        records = list(parse_jsonl(jsonl))
+        acc = SchemaAccumulator()
+        for r in records:
+            acc.add(r)
+        result = acc.result()
+        assert result.metadata_keys == discover_schema(jsonl)
+        assert result.record_count == len(records)
+        for name in ("mimetype", "uri", "content", "timestamp"):
+            expected = sum(1 for r in records if getattr(r, name) is not None)
+            got = result.fields[name].count if name in result.fields else 0
+            assert got == expected
+        # live only: nothing curated
+        assert result.description is None and result.uri is None
+
+    def test_fields_count_only_present_string_fields(self):
+        from arkiv.record import Record
+
+        acc = SchemaAccumulator()
+        acc.add(Record(content="a", timestamp="2024-01-01T00:00:00Z"))
+        acc.add(Record(content="b", metadata={"k": 1}))
+        acc.add(Record())
+        r = acc.result()
+        assert r.record_count == 3
+        assert {n: f.count for n, f in r.fields.items()} == {
+            "content": 2,
+            "timestamp": 1,
+        }
+        assert list(r.metadata_keys) == ["k"]
+
+    def test_result_is_repeatable(self):
+        from arkiv.record import Record
+
+        acc = SchemaAccumulator()
+        acc.add(Record(metadata={"k": "a"}))
+        first = acc.result()
+        acc.add(Record(metadata={"k": "b"}))
+        assert first.metadata_keys["k"].count == 1
+        assert acc.result().metadata_keys["k"].count == 2
+
+
+class TestMergeCollection:
+    def test_live_counts_curated_docs(self):
+        live = CollectionSchema(
+            record_count=5,
+            fields={"content": FieldEntry(count=5)},
+            metadata_keys={"k": SchemaEntry(type="string", count=5, values=["a"])},
+        )
+        curated = CollectionSchema(
+            record_count=99,
+            description="D",
+            uri="u://x",
+            fields={
+                "content": FieldEntry(count=99, description="Body."),
+                "mimetype": FieldEntry(count=0, description="Type."),
+                "uri": FieldEntry(count=0),
+            },
+            metadata_keys={
+                "k": SchemaEntry(
+                    type="string",
+                    count=99,
+                    values=["z"],
+                    description="K.",
+                    value_descriptions={"a": "A."},
+                )
+            },
+        )
+        m = merge_collection(live, curated)
+        assert m.record_count == 5
+        assert m.description == "D" and m.uri == "u://x"
+        assert m.fields == {
+            "mimetype": FieldEntry(count=0, description="Type."),
+            "content": FieldEntry(count=5, description="Body."),
+        }
+        assert m.metadata_keys["k"].values == ["a"]
+        assert m.metadata_keys["k"].count == 5
+        assert m.metadata_keys["k"].value_descriptions == {"a": "A."}
+
+    def test_no_curated_returns_live_content(self):
+        live = CollectionSchema(record_count=2, fields={"uri": FieldEntry(count=2)})
+        m = merge_collection(live, None)
+        assert m.record_count == 2 and m.fields == live.fields
+        assert m.description is None and m.uri is None
+
+
+class TestOverlayCurated:
+    def test_overlay_container_wins_field_by_field(self):
+        base = CollectionSchema(
+            record_count=4,
+            description="root desc",
+            uri="root://u",
+            fields={
+                "content": FieldEntry(count=4, description="root body"),
+                "uri": FieldEntry(count=4, description="root uri"),
+            },
+            metadata_keys={
+                "a": SchemaEntry(
+                    type="string",
+                    count=4,
+                    description="root a",
+                    value_descriptions={"x": "root x", "y": "root y"},
+                ),
+                "b": SchemaEntry(type="string", count=4, description="root b"),
+            },
+        )
+        over = CollectionSchema(
+            record_count=1,
+            description="container desc",
+            fields={
+                "content": FieldEntry(count=1, description="container body"),
+                "mimetype": FieldEntry(count=1, description="container mime"),
+            },
+            metadata_keys={
+                "a": SchemaEntry(
+                    type="number",
+                    count=1,
+                    value_descriptions={"x": "container x", "z": None},
+                ),
+                "c": SchemaEntry(type="string", count=1, description="container c"),
+            },
+        )
+        out = overlay_curated(base, over)
+        assert out.description == "container desc"
+        assert out.uri == "root://u"  # over has none: base kept
+        assert out.record_count == 4  # live fields stay with base
+        assert out.fields["content"].description == "container body"
+        assert out.fields["content"].count == 4
+        assert out.fields["uri"].description == "root uri"
+        assert out.fields["mimetype"].description == "container mime"
+        a = out.metadata_keys["a"]
+        assert a.description == "root a"  # over has none: base kept
+        assert a.type == "string" and a.count == 4  # live from base
+        assert a.value_descriptions == {
+            "x": "container x",
+            "y": "root y",
+            "z": None,
+        }
+        assert out.metadata_keys["b"].description == "root b"
+        assert out.metadata_keys["c"].description == "container c"
+
+    def test_overlay_none_text_does_not_erase_text(self):
+        base = CollectionSchema(
+            metadata_keys={
+                "a": SchemaEntry(
+                    type="string", count=1, value_descriptions={"x": "text"}
+                )
+            }
+        )
+        over = CollectionSchema(
+            metadata_keys={
+                "a": SchemaEntry(type="string", count=0, value_descriptions={"x": None})
+            }
+        )
+        out = overlay_curated(base, over)
+        assert out.metadata_keys["a"].value_descriptions == {"x": "text"}
+
+    def test_overlay_does_not_mutate_inputs(self):
+        base = CollectionSchema(
+            description="b", metadata_keys={"a": SchemaEntry("string", 1)}
+        )
+        over = CollectionSchema(
+            description="o",
+            metadata_keys={"a": SchemaEntry("string", 0, description="d")},
+        )
+        overlay_curated(base, over)
+        assert base.description == "b"
+        assert base.metadata_keys["a"].description is None

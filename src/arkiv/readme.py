@@ -64,9 +64,8 @@ def parse_readme(path: Union[str, Path]) -> Readme:
     return Readme(frontmatter=frontmatter, body=body)
 
 
-def save_readme(readme: Readme, path: Union[str, Path]) -> None:
-    """Write README.md with YAML frontmatter."""
-    path = Path(path)
+def render_readme(readme: Readme) -> str:
+    """Render README.md text: YAML frontmatter, a blank line, the body."""
     parts = []
 
     if readme.frontmatter:
@@ -89,5 +88,9 @@ def save_readme(readme: Readme, path: Union[str, Path]) -> None:
     text = "\n".join(parts)
     if not text.endswith("\n"):
         text += "\n"
+    return text
 
-    path.write_text(text, encoding="utf-8")
+
+def save_readme(readme: Readme, path: Union[str, Path]) -> None:
+    """Write README.md with YAML frontmatter."""
+    Path(path).write_text(render_readme(readme), encoding="utf-8")

@@ -26,6 +26,7 @@ from arkiv.schema import (
     save_schema_yaml,
     merge_schema,
 )
+from arkiv.errors import ArkivWarning
 from arkiv.database import Database
 from arkiv.readme import Readme, parse_readme, save_readme
 
@@ -114,7 +115,9 @@ class TestLoadSchemaYamlEdgeCases:
     def test_non_dict_collection_skipped(self, tmp_path):
         path = tmp_path / "schema.yaml"
         path.write_text("bad_collection: not_a_dict\n")
-        result = load_schema_yaml(path)
+        # Spec section 3: an unrecognized entry is skipped with a warning.
+        with pytest.warns(ArkivWarning, match="bad_collection"):
+            result = load_schema_yaml(path)
         assert "bad_collection" not in result
 
     def test_non_dict_key_data_skipped(self, tmp_path):
