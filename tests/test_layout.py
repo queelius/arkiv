@@ -339,3 +339,34 @@ def test_invalid_collection_name_raises(tmp_path):
     readme(tmp_path, "contents:\n- path: con.jsonl")
     with pytest.raises(ValueError, match="OS-reserved"):
         discover_layout(tmp_path)
+
+
+def test_container_readme_without_contents_scans_in_name_order(tmp_path):
+    write(tmp_path / "sub" / "zed.jsonl")
+    write(tmp_path / "sub" / "abe.jsonl")
+    readme(tmp_path / "sub", "name: just a name")
+    readme(tmp_path, "contents:\n- path: sub/")
+    layout = discover_layout(tmp_path)
+    assert names(layout) == ["abe", "zed"]
+    assert all(c.container == "sub" for c in layout.collections)
+    assert layout.containers["sub"].frontmatter["name"] == "just a name"
+
+
+@pytest.mark.parametrize("empty", ["contents: []", "contents:"])
+def test_container_readme_with_empty_contents_imports_none(tmp_path, empty):
+    write(tmp_path / "sub" / "a.jsonl")
+    readme(tmp_path / "sub", empty)
+    readme(tmp_path, "contents:\n- path: sub/")
+    layout = discover_layout(tmp_path)
+    assert layout.collections == []
+    assert "sub" in layout.containers and layout.containers["sub"] is not None
+
+
+def test_readmeless_container_without_jsonl_is_empty_and_silent(tmp_path):
+    write(tmp_path / "sub" / "notes.txt", "hi")
+    readme(tmp_path, "contents:\n- path: sub/")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        layout = discover_layout(tmp_path)
+    assert layout.collections == []
+    assert layout.containers == {"sub": None}

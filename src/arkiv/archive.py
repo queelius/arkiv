@@ -182,6 +182,12 @@ def _load_schemas(directory: Path, root: Path) -> Optional[Dict[str, CollectionS
     return load_schema_yaml(path)
 
 
+def _has_contents(readme: Optional[Readme]) -> bool:
+    """True if ``readme`` has a ``contents`` key: present is authoritative
+    (even null or ``[]``); only an absent key, or no README, means scan."""
+    return readme is not None and "contents" in readme.frontmatter
+
+
 def _listed_entries(readme: Readme, readme_path: Path) -> Iterator[Dict[str, Any]]:
     """The ``contents`` entries that name a path (anything else is skipped)."""
     for item in _contents_entries(readme.frontmatter, readme_path):
@@ -248,8 +254,8 @@ class _LayoutBuilder:
         sub_path = directory / "README.md"
         sub = _load_readme(sub_path, root)
         self.layout.containers[container] = sub
-        if sub is None:
-            # No README: same rule as a README-less archive root.
+        if sub is None or not _has_contents(sub):
+            # No README, or none listing contents: same rule as the root.
             for file in _scanned_jsonl(directory, root):
                 self.add(file, container, None)
         else:
@@ -296,7 +302,7 @@ def discover_layout(root: Path, readme: Optional[Path] = None) -> ArchiveLayout:
     root_readme = _load_readme(readme_path, root)
     builder = _LayoutBuilder(root, root_readme)
 
-    if root_readme is not None and "contents" in root_readme.frontmatter:
+    if root_readme is not None and _has_contents(root_readme):
         for item in _listed_entries(root_readme, readme_path):
             entry = _resolve_contents_entry(root, root, item["path"])
             if entry == root:
