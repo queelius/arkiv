@@ -370,3 +370,23 @@ def test_readmeless_container_without_jsonl_is_empty_and_silent(tmp_path):
         layout = discover_layout(tmp_path)
     assert layout.collections == []
     assert layout.containers == {"sub": None}
+
+
+def test_container_description_is_the_root_entry_naming_the_container(tmp_path):
+    write(tmp_path / "top.jsonl")
+    write(tmp_path / "sub" / "a.jsonl")
+    write(tmp_path / "bare" / "b.jsonl")
+    readme(tmp_path / "sub", "contents:\n- path: a.jsonl\n  description: the a file")
+    readme(
+        tmp_path,
+        "contents:\n- path: top.jsonl\n  description: top\n"
+        "- path: sub/\n  description: the sub dir\n"
+        "- path: bare/\n  description: the bare dir",
+    )
+    top, a, b = discover_layout(tmp_path).collections
+    assert (top.listed_description, top.container_description) == ("top", None)
+    assert (a.listed_description, a.container_description) == (
+        "the a file",
+        "the sub dir",
+    )
+    assert (b.listed_description, b.container_description) == (None, "the bare dir")

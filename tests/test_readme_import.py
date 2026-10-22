@@ -270,6 +270,17 @@ class TestCollisionDetection:
             db.import_readme(tmp_path / "README.md")
         db.close()
 
+    def test_same_file_listed_twice_raises(self, tmp_path):
+        # C10 (spec section 4): 0.4.1 imported a repeated entry once, silently.
+        (tmp_path / "conv.jsonl").write_text('{"content": "c"}\n')
+        (tmp_path / "README.md").write_text(
+            "---\ncontents:\n- path: conv.jsonl\n- path: conv.jsonl\n---\n"
+        )
+        db = Database(tmp_path / "test.db")
+        with pytest.raises(ValueError, match="listed more than once"):
+            db.import_readme(tmp_path / "README.md")
+        db.close()
+
     def test_distinct_collections_do_not_collide(self, tmp_path):
         # Sanity: distinct stems import fine, no false positive.
         (tmp_path / "conv.jsonl").write_text('{"content": "c"}\n')

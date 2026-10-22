@@ -4,15 +4,16 @@ import hashlib
 import json
 import sqlite3
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 import yaml
 
 from .archive import (
-    _contents_entries,
-    _require_inside,
-    _resolve_contents_entry,
+    ArchiveLayout,
+    CollectionSource,
+    discover_layout,
     validate_collection_name,
 )
 from .bundle import (
@@ -21,13 +22,18 @@ from .bundle import (
     iter_source_files,
     safe_relpath,
 )
+from .readme import Readme
 from .record import Record, normalize_timestamp, parse_jsonl
 from .schema import (
+    SchemaAccumulator,
     SchemaEntry,
     CollectionSchema,
+    FieldEntry,
     discover_schema,
     discover_schema_from_metadata,
+    merge_collection,
     merge_schema,
+    overlay_curated,
 )
 
 # Conventional subdirectory for binary assets referenced by file://media/...
@@ -80,6 +86,62 @@ def _is_media_asset_path(rel: Any) -> bool:
 
 # Internal call sites keep the old name; the rule itself lives in archive.py.
 _validate_collection_name = validate_collection_name
+
+
+@dataclass
+class CollectionRow:
+    """One row of ``_collections``: a collection's stored layout and curation.
+
+    ``path`` is the file path relative to the archive root as imported
+    (``sub/data.jsonl``), or None when there is no stored layout (a bare
+    ``.jsonl`` import). ``field_docs`` maps a known record field to its
+    curated description.
+    """
+
+    name: str
+    path: Optional[str] = None
+    description: Optional[str] = None
+    uri: Optional[str] = None
+    field_docs: Dict[str, str] = field(default_factory=dict)
+
+
+def _dump_frontmatter(frontmatter: Dict[str, Any]) -> str:
+    """README frontmatter as stored YAML text (``_metadata`` and ``_readmes``)."""
+    text: str = yaml.dump(
+        frontmatter,
+        default_flow_style=False,
+        allow_unicode=True,
+        sort_keys=False,
+    )
+    return text
+
+
+def _has_text(value: Any) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def _first_text(*candidates: Optional[str]) -> Optional[str]:
+    """The first candidate that is a non-empty string, else None."""
+    for candidate in candidates:
+        if _has_text(candidate):
+            return candidate
+    return None
+
+
+def _curated_view(
+    layout: ArchiveLayout, source: CollectionSource
+) -> Optional[CollectionSchema]:
+    """A collection's curated schema: its root ``schema.yaml`` entry, overlaid
+    field by field by its container's (the container wins, spec section 3)."""
+    root = layout.schemas.get(None, {}).get(source.name)
+    container = (
+        layout.schemas.get(source.container, {}).get(source.name)
+        if source.container is not None
+        else None
+    )
+    if root is not None and container is not None:
+        return overlay_curated(root, container)
+    return container if container is not None else root
 
 
 def _allow_all(*_args: Any) -> int:
@@ -137,6 +199,20 @@ class Database:
                 content BLOB
             );
 
+            CREATE TABLE IF NOT EXISTS _collections (
+                collection TEXT PRIMARY KEY,
+                path TEXT,
+                description TEXT,
+                uri TEXT,
+                fields TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS _readmes (
+                dir TEXT PRIMARY KEY,
+                frontmatter TEXT,
+                body TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_records_collection ON records(collection);
             CREATE INDEX IF NOT EXISTS idx_records_mimetype ON records(mimetype);
             CREATE INDEX IF NOT EXISTS idx_records_timestamp ON records(timestamp);
@@ -152,6 +228,11 @@ class Database:
         # apart from enumerated values (sample_values used to hold both).
         if not self._has_column("_schema", "example"):
             self.conn.execute("ALTER TABLE _schema ADD COLUMN example TEXT")
+            self.conn.commit()
+        # Migration: _schema.value_descriptions holds a key's curated notes on
+        # individual values (JSON, keyed by str(value)).
+        if not self._has_column("_schema", "value_descriptions"):
+            self.conn.execute("ALTER TABLE _schema ADD COLUMN value_descriptions TEXT")
             self.conn.commit()
         self._migrate_timestamps()
 
@@ -192,24 +273,61 @@ class Database:
     ) -> int:
         """Import a JSONL file into the database.
 
-        Replaces any existing records in the same collection.
+        Replaces any existing records in the same collection. Curation already
+        stored for the collection (its ``_collections`` row, and each key's
+        description and ``value_descriptions``) survives the reimport; a new
+        collection gets a ``_collections`` row with no stored path.
         Returns the number of records imported.
         """
         path = Path(path)
         if collection is None:
             collection = path.stem
-        _validate_collection_name(collection)
-
-        # Replace semantics: clear existing records for this collection
-        self.conn.execute(
-            "DELETE FROM records WHERE collection = ?", (collection,)
+        stored = self._load_collection_row(collection)
+        curated = CollectionSchema(
+            description=stored.description if stored else None,
+            uri=stored.uri if stored else None,
+            fields={
+                name: FieldEntry(description=text)
+                for name, text in (stored.field_docs if stored else {}).items()
+            },
+            metadata_keys=self._load_schema_entries(collection),
+        )
+        return self._import_collection(
+            collection,
+            parse_jsonl(path),
+            path=stored.path if stored else None,
+            curated=curated,
         )
 
+    def _import_collection(
+        self,
+        collection: str,
+        records: Iterable[Record],
+        *,
+        path: Optional[str],
+        curated: Optional[CollectionSchema],
+        listed: Iterable[Optional[str]] = (),
+    ) -> int:
+        """Replace one collection: its records, ``_schema`` rows and
+        ``_collections`` row.
+
+        Records are streamed once, each inserted and fed to the one schema
+        discovery. Live schema values come only from that discovery; from
+        ``curated`` only the curated fields are taken (``merge_collection``).
+        The collection description is the curated one, else the first of
+        ``listed`` with text (the README ``contents`` descriptions, most
+        specific first). Returns the number of records imported.
+        """
+        _validate_collection_name(collection)
+        self.conn.execute("DELETE FROM records WHERE collection = ?", (collection,))
+        acc = SchemaAccumulator()
         count = 0
-        for record in parse_jsonl(path):
+        for record in records:
             ts_norm, ts_orig = normalize_timestamp(record.timestamp)
             self.conn.execute(
-                "INSERT INTO records (collection, mimetype, uri, content, timestamp, timestamp_original, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO records (collection, mimetype, uri, content, "
+                "timestamp, timestamp_original, metadata) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     collection,
                     record.mimetype,
@@ -220,18 +338,146 @@ class Database:
                     json.dumps(record.metadata) if record.metadata else None,
                 ),
             )
+            acc.add(record)
             count += 1
+        schema = merge_collection(acc.result(), curated)
+        self._save_schema_entries(collection, schema.metadata_keys)
+        field_docs = {
+            name: entry.description
+            for name, entry in schema.fields.items()
+            if _has_text(entry.description)
+        }
+        values = (
+            path,
+            _first_text(schema.description, *listed),
+            schema.uri if _has_text(schema.uri) else None,
+            json.dumps(field_docs) if field_docs else None,
+            collection,
+        )
+        # Update in place when the row exists, so a reimported collection
+        # keeps its rowid and with it its place in the collection order.
+        updated = self.conn.execute(
+            "UPDATE _collections SET path = ?, description = ?, uri = ?, "
+            "fields = ? WHERE collection = ?",
+            values,
+        )
+        if updated.rowcount == 0:
+            self.conn.execute(
+                "INSERT INTO _collections (path, description, uri, fields, "
+                "collection) VALUES (?, ?, ?, ?, ?)",
+                values,
+            )
         self.conn.commit()
-
-        # Pre-compute schema (preserve existing descriptions)
-        schema = discover_schema(path)
-        existing_desc = self._load_schema_descriptions(collection)
-        for key, entry in schema.items():
-            if key in existing_desc:
-                entry.description = existing_desc[key]
-        self._save_schema_entries(collection, schema)
-
         return count
+
+    def import_layout(self, layout: ArchiveLayout) -> int:
+        """Import every collection of a discovered layout (the one import path).
+
+        For each collection, in layout order: its records, its schema (live
+        values from the data; curated fields from the root ``schema.yaml``
+        entry overlaid by the container's), and its ``_collections`` row. The
+        description is the first found of: container ``schema.yaml``, root
+        ``schema.yaml``, container README ``contents``, root README
+        ``contents`` (spec section 3). Then one ``_readmes`` row per container
+        (all earlier rows are replaced) and the root README in ``_metadata``.
+        Returns the number of records imported.
+        """
+        total = 0
+        for source in layout.collections:
+            container_listed = source.listed_description if source.container else None
+            root_listed = (
+                source.container_description
+                if source.container
+                else source.listed_description
+            )
+            total += self._import_collection(
+                source.name,
+                parse_jsonl(source.file),
+                path=source.path,
+                curated=_curated_view(layout, source),
+                listed=(container_listed, root_listed),
+            )
+        self.conn.execute("DELETE FROM _readmes")
+        for directory, readme in layout.containers.items():
+            self.conn.execute(
+                "INSERT INTO _readmes (dir, frontmatter, body) VALUES (?, ?, ?)",
+                (
+                    directory,
+                    None if readme is None else _dump_frontmatter(readme.frontmatter),
+                    None if readme is None else readme.body,
+                ),
+            )
+        self.conn.commit()
+        if layout.readme is not None:
+            self._store_readme_metadata(layout.readme)
+        return total
+
+    def load_collections(self) -> List[CollectionRow]:
+        """The ``_collections`` rows in import (rowid) order: the one reader.
+
+        A NULL ``fields`` column (no curated field descriptions) reads as
+        ``{}``. A database without the table (0.4, opened read-only) yields
+        ``[]``.
+        """
+        return self._select_collections("ORDER BY rowid", ())
+
+    def _load_collection_row(self, collection: str) -> Optional[CollectionRow]:
+        rows = self._select_collections("WHERE collection = ?", (collection,))
+        return rows[0] if rows else None
+
+    def _select_collections(self, clause: str, params: tuple) -> List[CollectionRow]:
+        try:
+            rows = self.conn.execute(
+                "SELECT collection, path, description, uri, fields "
+                f"FROM _collections {clause}",
+                params,
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [
+            CollectionRow(
+                name=row[0],
+                path=row[1],
+                description=row[2],
+                uri=row[3],
+                field_docs=json.loads(row[4]) if row[4] is not None else {},
+            )
+            for row in rows
+        ]
+
+    def load_readmes(self) -> Dict[str, Optional[Readme]]:
+        """Container READMEs by directory, in import order: the one reader of
+        ``_readmes``. A container with no README (both columns NULL) maps to
+        None. A database without the table yields ``{}``."""
+        try:
+            rows = self.conn.execute(
+                "SELECT dir, frontmatter, body FROM _readmes ORDER BY rowid"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        readmes: Dict[str, Optional[Readme]] = {}
+        for directory, frontmatter, body in rows:
+            if frontmatter is None and body is None:
+                readmes[directory] = None
+            else:
+                readmes[directory] = Readme(
+                    frontmatter=self._parse_stored_frontmatter(frontmatter),
+                    body=body or "",
+                )
+        return readmes
+
+    def _parse_stored_frontmatter(self, text: Optional[str]) -> Dict[str, Any]:
+        """Stored YAML frontmatter text as a dict (``{}`` if absent or not a
+        mapping); invalid YAML raises ``ValueError`` naming the database."""
+        if text is None:
+            return {}
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise ValueError(
+                f"invalid YAML in the README frontmatter stored in {self.path}: {e}"
+            ) from None
+        return data if isinstance(data, dict) else {}
 
     def insert_record(
         self,
@@ -346,7 +592,8 @@ class Database:
         """Recompute and persist the schema for a collection.
 
         Scans all records in the given collection, rebuilds the `_schema`
-        rows from scratch, and preserves existing curated descriptions.
+        rows from scratch, and preserves the existing curated fields (each
+        key's description and ``value_descriptions``).
         Call this after a batch of `insert_record()` writes to bring the
         pre-computed schema back in sync with the data.
         """
@@ -362,11 +609,8 @@ class Database:
                 yield json.loads(row[0])
 
         schema = discover_schema_from_metadata(_metadata_iter())
-        existing_desc = self._load_schema_descriptions(collection)
-        for key, entry in schema.items():
-            if key in existing_desc:
-                entry.description = existing_desc[key]
-        self._save_schema_entries(collection, schema)
+        stored = self._load_schema_entries(collection)
+        self._save_schema_entries(collection, merge_schema(schema, stored))
 
     def _load_schema_descriptions(self, collection: str) -> Dict[str, str]:
         """Load existing schema descriptions for a collection."""
@@ -380,15 +624,18 @@ class Database:
         """Load the stored ``_schema`` rows for a collection, in stored order.
 
         The one reader of ``_schema``. A database without the table yields
-        ``{}``; one from before the ``example`` column (opened read-only, so
-        never migrated) reads ``example`` as NULL.
+        ``{}``; one from before the ``example`` or ``value_descriptions``
+        column (opened read-only, so never migrated) reads it as NULL.
         """
         if not self._has_column("_schema", "key_path"):
             return {}
-        example_col = "example" if self._has_column("_schema", "example") else "NULL"
+        optional = ", ".join(
+            col if self._has_column("_schema", col) else "NULL"
+            for col in ("example", "value_descriptions")
+        )
         rows = self.conn.execute(
             "SELECT key_path, type, count, sample_values, description, "
-            f"{example_col} FROM _schema WHERE collection = ? ORDER BY rowid",
+            f"{optional} FROM _schema WHERE collection = ? ORDER BY rowid",
             (collection,),
         ).fetchall()
         return {
@@ -398,6 +645,7 @@ class Database:
                 values=json.loads(row[3]) if row[3] is not None else None,
                 example=json.loads(row[5]) if row[5] is not None else None,
                 description=row[4],
+                value_descriptions=json.loads(row[6]) if row[6] is not None else None,
             )
             for row in rows
         }
@@ -412,8 +660,8 @@ class Database:
         for key, entry in entries.items():
             self.conn.execute(
                 "INSERT INTO _schema (collection, key_path, type, count, "
-                "sample_values, description, example) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "sample_values, description, example, value_descriptions) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     collection,
                     key,
@@ -422,6 +670,11 @@ class Database:
                     json.dumps(entry.values) if entry.values is not None else None,
                     entry.description,
                     json.dumps(entry.example) if entry.example is not None else None,
+                    (
+                        json.dumps(entry.value_descriptions)
+                        if entry.value_descriptions is not None
+                        else None
+                    ),
                 ),
             )
         self.conn.commit()
@@ -535,11 +788,16 @@ class Database:
                 "SELECT COUNT(*) FROM records WHERE collection = ?",
                 (collection,),
             ).fetchone()[0]
-            result = {
+            result: Dict[str, Any] = {
                 "collection": collection,
                 "record_count": record_count,
-                "metadata_keys": {},
             }
+            row = self._load_collection_row(collection)
+            if row is not None and row.description is not None:
+                result["description"] = row.description
+            if row is not None and row.uri is not None:
+                result["uri"] = row.uri
+            result["metadata_keys"] = {}
             for key, schema_entry in entries.items():
                 entry = {
                     "type": schema_entry.type,
@@ -552,6 +810,13 @@ class Database:
                     entry["example"] = schema_entry.example
                 if schema_entry.description is not None:
                     entry["description"] = schema_entry.description
+                texts = {
+                    value: text
+                    for value, text in (schema_entry.value_descriptions or {}).items()
+                    if text is not None
+                }
+                if texts:
+                    entry["value_descriptions"] = texts
                 result["metadata_keys"][key] = entry
             return result
         else:
@@ -565,9 +830,12 @@ class Database:
     def merge_curated_schema(
         self, collection: str, curated_keys: Dict[str, SchemaEntry]
     ) -> None:
-        """Update _schema rows with curated descriptions and values.
+        """Merge curated keys into a collection's stored ``_schema`` rows
+        (``merge_schema``: curated descriptions and ``value_descriptions``;
+        documented keys absent from the data are added with count 0).
 
-        Keys in curated but not in data are added with count=0.
+        A library helper; directory import no longer calls it, since
+        ``import_layout`` merges curation while it imports.
         """
         existing = self._load_schema_entries(collection)
         merged = merge_schema(existing, curated_keys)
@@ -578,13 +846,7 @@ class Database:
         upsert = "INSERT OR REPLACE INTO _metadata (key, value) VALUES (?, ?)"
         if readme.frontmatter:
             self.conn.execute(
-                upsert,
-                ("readme_frontmatter", yaml.dump(
-                    readme.frontmatter,
-                    default_flow_style=False,
-                    allow_unicode=True,
-                    sort_keys=False,
-                )),
+                upsert, ("readme_frontmatter", _dump_frontmatter(readme.frontmatter))
             )
         if readme.body:
             self.conn.execute(upsert, ("readme_body", readme.body))
@@ -592,8 +854,6 @@ class Database:
 
     def _load_readme_metadata(self) -> Optional["Readme"]:
         """Load README data from _metadata table. Returns Readme or None."""
-        from .readme import Readme
-
         try:
             rows = self.conn.execute(
                 "SELECT key, value FROM _metadata"
@@ -607,20 +867,8 @@ class Database:
         if "readme_frontmatter" not in meta and "readme_body" not in meta:
             return None
 
-        frontmatter = {}
-        if "readme_frontmatter" in meta:
-            try:
-                fm = yaml.safe_load(meta["readme_frontmatter"])
-            except yaml.YAMLError as e:
-                raise ValueError(
-                    f"invalid YAML in the README frontmatter stored in "
-                    f"{self.path}: {e}"
-                ) from None
-            if isinstance(fm, dict):
-                frontmatter = fm
-
         return Readme(
-            frontmatter=frontmatter,
+            frontmatter=self._parse_stored_frontmatter(meta.get("readme_frontmatter")),
             body=meta.get("readme_body", ""),
         )
 
@@ -890,150 +1138,34 @@ class Database:
     def import_directory(self, source_dir: Union[str, Path]) -> int:
         """Import a whole archive directory into this database.
 
-        Uses ``README.md`` when the directory has one. Otherwise every
-        root-level ``*.jsonl`` source file is imported as its own collection,
-        in sorted order, followed by the ``media/`` subtree. Raises
-        ``ValueError`` when the directory has neither. Returns the number of
+        ``import_layout(discover_layout(source_dir))``, then the ``media/``
+        subtree. Raises ``ValueError`` when the directory has neither a
+        ``README.md`` nor a root-level ``*.jsonl`` file. Returns the number of
         records imported.
         """
         source_dir = Path(source_dir)
-        readme = source_dir / "README.md"
-        if readme.is_file():
-            return self.import_readme(readme)
-        jsonls = sorted(
-            (rel, path)
-            for rel, path in iter_source_files(source_dir)
-            if "/" not in rel and rel.endswith(".jsonl")
-        )
-        if not jsonls:
+        layout = discover_layout(source_dir)
+        if layout.readme is None and not layout.collections:
             raise ValueError(
                 f"Directory has no README.md and no .jsonl files: {source_dir}"
             )
-        count = sum(self.import_jsonl(path) for _rel, path in jsonls)
+        count = self.import_layout(layout)
         self.import_assets(source_dir)
         return count
 
     def import_readme(self, readme_path: Union[str, Path]) -> int:
-        """Import all collections described in a README.md.
+        """Import the archive a README describes, as ``import_directory``
+        does, reading this README (whatever its name) as the root one.
 
-        1. Parse README.md frontmatter → store in _metadata
-        2. For each contents entry, import the JSONL file
-        3. If sibling schema.yaml exists, merge curated schema
-        4. Slurp the media/ subtree into _assets
-
+        Raises ``FileNotFoundError`` when ``readme_path`` is not a file.
         Returns total records imported.
         """
-        from .readme import parse_readme
-        from .schema import load_schema_yaml
-
         readme_path = Path(readme_path)
-        # The README itself can be a symlink to a host file; its text would
-        # land in _metadata and travel on in every export.
-        _require_inside(readme_path, readme_path.parent)
-        readme = parse_readme(readme_path)
-        base_dir = readme_path.parent
-
-        # Store README metadata
-        self._store_readme_metadata(readme)
-
-        # Track which collection each source path claims, so two contents
-        # entries that resolve to the same collection name raise instead of
-        # silently destroying the first via import_jsonl's replace semantics.
-        # A fresh map per top-level import keeps legitimate re-imports (the
-        # same archive converted twice) idempotent rather than self-colliding.
-        seen: Dict[str, Path] = {}
-
-        total = 0
-        for item in _contents_entries(readme.frontmatter, readme_path):
-            if not isinstance(item, dict) or "path" not in item:
-                continue
-            entry_path = _resolve_contents_entry(base_dir, base_dir, item["path"])
-            if entry_path.is_dir():
-                sub_readme = entry_path / "README.md"
-                if sub_readme.is_file():
-                    _require_inside(sub_readme, base_dir)
-                    total += self._import_nested_readme(sub_readme, seen, base_dir)
-            elif entry_path.suffix == ".jsonl" and entry_path.exists():
-                total += self._import_collection_checked(entry_path, seen, base_dir)
-
-        # Merge curated schema if schema.yaml exists
-        schema_yaml_path = base_dir / "schema.yaml"
-        if schema_yaml_path.is_file():
-            _require_inside(schema_yaml_path, base_dir)
-            curated = load_schema_yaml(schema_yaml_path)
-            for coll_name, coll_schema in curated.items():
-                self.merge_curated_schema(coll_name, coll_schema.metadata_keys)
-
-        # Carry binary assets (media/) into the database form.
-        self.import_assets(base_dir)
-
-        return total
-
-    def _import_collection_checked(
-        self,
-        entry_path: Path,
-        seen: Dict[str, Path],
-        archive_root: Path,
-    ) -> int:
-        """Import one JSONL collection, raising on a name collision.
-
-        Collection identity is the filename stem (SPEC 1.2), so two contents
-        entries at different paths can resolve to the same collection. Because
-        import_jsonl uses replace semantics, importing the second would
-        silently delete the first. Detect that here and raise a clear error
-        naming both sources (relative to the archive root) so the user can
-        rename one.
-        """
-        name = entry_path.stem
-        resolved = entry_path.resolve()
-        if name in seen and seen[name] != resolved:
-
-            def _rel(p: Path) -> Path:
-                try:
-                    return p.relative_to(archive_root.resolve())
-                except ValueError:
-                    return p
-
-            raise ValueError(
-                f"collection name collision: {name!r}\n"
-                f"  {_rel(seen[name])}  and  {_rel(resolved)}\n"
-                f"  both map to collection {name!r}. Rename one so each "
-                f"collection is unique within the archive."
-            )
-        seen[name] = resolved
-        return self.import_jsonl(entry_path, collection=name)
-
-    def _import_nested_readme(
-        self,
-        readme_path: Union[str, Path],
-        seen: Dict[str, Path],
-        archive_root: Path,
-    ) -> int:
-        """Import contents of a nested README without storing its metadata."""
-        from .readme import parse_readme
-        from .schema import load_schema_yaml
-
-        readme_path = Path(readme_path)
-        sub_readme = parse_readme(readme_path)
-        base_dir = readme_path.parent
-        total = 0
-
-        for item in _contents_entries(sub_readme.frontmatter, readme_path):
-            if not isinstance(item, dict) or "path" not in item:
-                continue
-            entry_path = _resolve_contents_entry(base_dir, archive_root, item["path"])
-            if entry_path.suffix == ".jsonl" and entry_path.exists():
-                total += self._import_collection_checked(entry_path, seen, archive_root)
-
-        # Merge per-collection schema.yaml if present
-        schema_yaml_path = base_dir / "schema.yaml"
-        if schema_yaml_path.is_file():
-            _require_inside(schema_yaml_path, archive_root)
-            curated = load_schema_yaml(schema_yaml_path)
-            for coll_name, coll_schema in curated.items():
-                self.merge_curated_schema(coll_name, coll_schema.metadata_keys)
-
-        return total
+        if not readme_path.is_file():
+            raise FileNotFoundError(f"README not found: {readme_path}")
+        count = self.import_layout(discover_layout(readme_path.parent, readme_path))
+        self.import_assets(readme_path.parent)
+        return count
 
     def close(self) -> None:
         self.conn.close()

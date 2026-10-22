@@ -772,3 +772,86 @@ class TestSchemaExampleColumn:
         db.close()
         assert entry["values"] == []
         assert entry["example"] == "id-0"
+
+
+class TestBareJsonlCollectionRow:
+    """A bare ``.jsonl`` import writes a ``_collections`` row with no stored
+    path, and keeps curation already stored for the collection (spec 3)."""
+
+    def test_new_collection_row_has_no_path(self, tmp_path):
+        f = tmp_path / "notes.jsonl"
+        f.write_text('{"content": "a"}\n')
+        db = Database(tmp_path / "t.db")
+        assert db.import_jsonl(f) == 1
+        (row,) = db.load_collections()
+        db.close()
+        assert (row.name, row.path, row.description, row.uri) == (
+            "notes",
+            None,
+            None,
+            None,
+        )
+        assert row.field_docs == {}
+
+    def test_reimport_keeps_stored_row_and_value_descriptions(self, tmp_path):
+        root = tmp_path / "archive"
+        (root / "sub").mkdir(parents=True)
+        (root / "sub" / "data.jsonl").write_text(
+            '{"content": "a", "metadata": {"role": "user"}}\n'
+        )
+        (root / "README.md").write_text(
+            "---\ncontents:\n- path: sub/data.jsonl\n  description: Data.\n---\n"
+        )
+        (root / "schema.yaml").write_text(
+            "data:\n  uri: d://{id}\n  fields:\n    content: {description: Text.}\n"
+            "  metadata_keys:\n    role:\n      description: Who.\n"
+            "      value_descriptions: {user: A person.}\n"
+        )
+        db = Database(tmp_path / "t.db")
+        db.import_directory(root)
+        newer = tmp_path / "data.jsonl"
+        newer.write_text(
+            '{"content": "b", "metadata": {"role": "user"}}\n'
+            '{"content": "c", "metadata": {"role": "bot"}}\n'
+        )
+        assert db.import_jsonl(newer) == 2
+        (row,) = db.load_collections()
+        key = db.get_schema("data")["metadata_keys"]["role"]
+        db.close()
+        assert (row.path, row.description, row.uri) == (
+            "sub/data.jsonl",
+            "Data.",
+            "d://{id}",
+        )
+        assert row.field_docs == {"content": "Text."}
+        assert key["description"] == "Who."
+        assert key["value_descriptions"] == {"user": "A person."}
+        assert key["count"] == 2 and key["values"] == ["bot", "user"]
+
+    def test_refresh_schema_keeps_value_descriptions(self, tmp_path):
+        root = tmp_path / "archive"
+        root.mkdir()
+        (root / "data.jsonl").write_text('{"metadata": {"role": "user"}}\n')
+        (root / "schema.yaml").write_text(
+            "data:\n  metadata_keys:\n    role:\n"
+            "      value_descriptions: {user: A person.}\n"
+        )
+        db = Database(tmp_path / "t.db")
+        db.import_directory(root)
+        db.insert_record("data", "x", metadata={"role": "bot"})
+        db.refresh_schema("data")
+        key = db.get_schema("data")["metadata_keys"]["role"]
+        db.close()
+        assert key["values"] == ["bot", "user"]
+        assert key["value_descriptions"] == {"user": "A person."}
+
+    def test_reimport_keeps_collection_order(self, tmp_path):
+        # Decision 4: collection order is _collections rowid order.
+        db = Database(tmp_path / "t.db")
+        for name in ("b", "a", "c"):
+            f = tmp_path / f"{name}.jsonl"
+            f.write_text('{"content": "x"}\n')
+            db.import_jsonl(f)
+        db.import_jsonl(tmp_path / "b.jsonl")
+        assert [row.name for row in db.load_collections()] == ["b", "a", "c"]
+        db.close()

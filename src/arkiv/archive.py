@@ -141,6 +141,9 @@ class CollectionSource:
     file: Path
     container: Optional[str]  # container dir ("sub"), None when the root lists it
     listed_description: Optional[str]  # ``description`` of the listing entry
+    # ``description`` of the root ``contents`` entry naming the container
+    # (``sub/``); None for a collection the root lists itself.
+    container_description: Optional[str] = None
 
 
 @dataclass
@@ -212,6 +215,12 @@ def _scanned_jsonl(directory: Path, root: Path) -> List[Path]:
     )
 
 
+def _entry_description(item: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The ``description`` of a ``contents`` entry, if it is a string."""
+    description = item.get("description") if item is not None else None
+    return description if isinstance(description, str) else None
+
+
 class _LayoutBuilder:
     """Accumulates collections, refusing a name that appears twice (C10)."""
 
@@ -220,7 +229,11 @@ class _LayoutBuilder:
         self._seen: Dict[str, str] = {}
 
     def add(
-        self, file: Path, container: Optional[str], item: Optional[Dict[str, Any]]
+        self,
+        file: Path,
+        container: Optional[str],
+        item: Optional[Dict[str, Any]],
+        container_item: Optional[Dict[str, Any]] = None,
     ) -> None:
         name = validate_collection_name(file.stem)
         path = file.relative_to(self.layout.root).as_posix()
@@ -234,21 +247,20 @@ class _LayoutBuilder:
             )
             raise ValueError(f"collection name collision: {name!r}\n  {why}")
         self._seen[name] = path
-        description = item.get("description") if item is not None else None
         self.layout.collections.append(
             CollectionSource(
                 name=name,
                 path=path,
                 file=file,
                 container=container,
-                listed_description=(
-                    description if isinstance(description, str) else None
-                ),
+                listed_description=_entry_description(item),
+                container_description=_entry_description(container_item),
             )
         )
 
-    def add_container(self, directory: Path) -> None:
-        """Add the collections of a container directory (one level only)."""
+    def add_container(self, directory: Path, item: Dict[str, Any]) -> None:
+        """Add the collections of a container directory (one level only);
+        ``item`` is the root ``contents`` entry that names it."""
         root = self.layout.root
         container = directory.relative_to(root).as_posix()
         sub_path = directory / "README.md"
@@ -257,21 +269,21 @@ class _LayoutBuilder:
         if sub is None or not _has_contents(sub):
             # No README, or none listing contents: same rule as the root.
             for file in _scanned_jsonl(directory, root):
-                self.add(file, container, None)
+                self.add(file, container, None, item)
         else:
-            for item in _listed_entries(sub, sub_path):
-                entry = _resolve_contents_entry(directory, root, item["path"])
+            for sub_item in _listed_entries(sub, sub_path):
+                entry = _resolve_contents_entry(directory, root, sub_item["path"])
                 if entry == directory:
                     continue
                 if entry.is_dir():
                     warnings.warn(
-                        f"{sub_path}: directory entry {item['path']!r} inside a "
+                        f"{sub_path}: directory entry {sub_item['path']!r} inside a "
                         "container is not imported (containers nest one level)",
                         ArkivWarning,
                         stacklevel=3,
                     )
                 elif entry.suffix == ".jsonl" and entry.is_file():
-                    self.add(entry, container, item)
+                    self.add(entry, container, sub_item, item)
         schemas = _load_schemas(directory, root)
         if schemas is not None:
             self.layout.schemas[container] = schemas
@@ -308,7 +320,7 @@ def discover_layout(root: Path, readme: Optional[Path] = None) -> ArchiveLayout:
             if entry == root:
                 continue
             if entry.is_dir():
-                builder.add_container(entry)
+                builder.add_container(entry, item)
             elif entry.suffix == ".jsonl" and entry.is_file():
                 builder.add(entry, None, item)
     else:

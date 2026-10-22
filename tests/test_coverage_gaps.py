@@ -287,7 +287,14 @@ class TestImportReadmeEdgeCases:
         db.close()
 
     def test_schema_yaml_references_collection_not_in_data(self, tmp_path):
-        """schema.yaml with a collection not in README contents still merges."""
+        """schema.yaml naming a collection the layout does not list: the
+        listed collection merges, the other is not a collection.
+
+        Changed in 0.5.0 (spec sections 3 and 4): import goes through the one
+        collection rule, so a schema.yaml entry alone no longer creates
+        ``_schema`` rows for a collection with no file (0.4.1 stored them,
+        and its export then dropped them).
+        """
         (tmp_path / "data.jsonl").write_text(
             '{"metadata": {"role": "user"}}\n'
         )
@@ -309,8 +316,8 @@ class TestImportReadmeEdgeCases:
         assert schema["metadata_keys"]["role"]["description"] == "Speaker identity"
 
         schema_other = db.get_schema("other")
-        assert "orphan_key" in schema_other["metadata_keys"]
-        assert schema_other["metadata_keys"]["orphan_key"]["count"] == 0
+        assert schema_other["metadata_keys"] == {}
+        assert [row.name for row in db.load_collections()] == ["data"]
         db.close()
 
 
