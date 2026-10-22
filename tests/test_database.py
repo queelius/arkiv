@@ -855,3 +855,18 @@ class TestBareJsonlCollectionRow:
         db.import_jsonl(tmp_path / "b.jsonl")
         assert [row.name for row in db.load_collections()] == ["b", "a", "c"]
         db.close()
+
+    def test_reimport_of_reordered_directory_follows_the_new_order(self, tmp_path):
+        # Decision 4 with the directory authoritative: import_layout reorders.
+        root = tmp_path / "archive"
+        root.mkdir()
+        for name in ("a", "b"):
+            (root / f"{name}.jsonl").write_text('{"content": "x"}\n')
+        readme = root / "README.md"
+        readme.write_text("---\ncontents:\n- path: a.jsonl\n- path: b.jsonl\n---\n")
+        db = Database(tmp_path / "t.db")
+        db.import_directory(root)
+        readme.write_text("---\ncontents:\n- path: b.jsonl\n- path: a.jsonl\n---\n")
+        db.import_directory(root)
+        assert [row.name for row in db.load_collections()] == ["b", "a"]
+        db.close()

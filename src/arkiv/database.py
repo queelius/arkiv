@@ -383,7 +383,16 @@ class Database:
         the container, never a collection. Then one ``_readmes`` row per
         container (all earlier rows are replaced) and the root README in
         ``_metadata``. Returns the number of records imported.
+
+        The layout's ``_collections`` rows are deleted first and re-inserted
+        in layout order, so a reordered directory reorders the collections
+        (decision 4: rowid order is the collection order; the directory form
+        is authoritative). Only a bare ``import_jsonl`` keeps a row in place.
         """
+        self.conn.executemany(
+            "DELETE FROM _collections WHERE collection = ?",
+            [(source.name,) for source in layout.collections],
+        )
         total = 0
         for source in layout.collections:
             total += self._import_collection(
