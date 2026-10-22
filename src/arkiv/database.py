@@ -6,7 +6,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Union
 
 import yaml
@@ -20,6 +20,7 @@ from .archive import (
 from .bundle import (
     _atomic_replace,
     _within,
+    is_fingerprinted,
     iter_source_files,
     safe_relpath,
 )
@@ -43,18 +44,53 @@ from .schema import (
 _MEDIA_DIRNAME = "media"
 
 
+def _fingerprinted_files(source: Path) -> Iterator[Any]:
+    """Yield ``(relposix, path)`` for each file the freshness checks cover:
+    the source files minus those longecho regenerates (``is_fingerprinted``).
+    For a bare ``.jsonl`` file, that one file, named by its own file name."""
+    if source.is_file():
+        yield source.name, source
+        return
+    for relposix, p in iter_source_files(source):
+        if is_fingerprinted(PurePosixPath(relposix)):
+            yield relposix, p
+
+
 def _source_fingerprint(source_dir: Union[str, Path]) -> str:
     """A content hash of the directory form, stable across re-conversions.
 
-    SHA-256 over each source file's relative path and its own content hash,
-    in sorted path order. Two directories with identical canonical files
-    (regardless of the derived .db) produce the same fingerprint.
+    SHA-256 over each fingerprinted source file's relative path and its own
+    content hash, in sorted path order. Two directories with identical
+    canonical files (regardless of the derived .db, ``FIXITY.sha256`` or
+    ``site/``) produce the same fingerprint.
     """
     h = hashlib.sha256()
-    for relposix, p in iter_source_files(source_dir):
+    for relposix, p in _fingerprinted_files(Path(source_dir)):
         h.update(relposix.encode("utf-8"))
         h.update(b"\0")
         h.update(hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def _source_signature(source: Union[str, Path]) -> str:
+    """A cheap stat signature of the source set, for auto-db freshness.
+
+    SHA-256 over the sorted ``(relposix, size, mtime_ns)`` of the same files
+    the content fingerprint covers (no file is read). Unlike an
+    "any file newer than the db" check it also changes when a file is
+    deleted, renamed, or replaced by one with an older mtime. For a bare
+    ``.jsonl`` file it covers that one file.
+    """
+    entries = []
+    for relposix, p in _fingerprinted_files(Path(source)):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        entries.append((relposix, st.st_size, st.st_mtime_ns))
+    h = hashlib.sha256()
+    for relposix, size, mtime_ns in sorted(entries):
+        h.update(f"{relposix}\0{size}\0{mtime_ns}\n".encode("utf-8"))
     return h.hexdigest()
 
 
@@ -592,6 +628,16 @@ class Database:
         self.conn.execute(upsert, ("inserts_since_convert", "0"))
         self.conn.commit()
         return fp
+
+    def store_source_signature(self, signature: str) -> None:
+        """Record the stat signature of the source set this database was
+        built from (see :func:`_source_signature`). ``arkiv query`` and
+        ``arkiv mcp`` compare it to decide whether the auto-db is stale."""
+        self.conn.execute(
+            "INSERT OR REPLACE INTO _metadata (key, value) VALUES (?, ?)",
+            ("source_signature", signature),
+        )
+        self.conn.commit()
 
     def sync_status(self, source_dir: Union[str, Path]) -> Dict[str, Any]:
         """Report whether this database is in sync with *source_dir*.
@@ -1246,7 +1292,9 @@ def refuse_unexported_writes(db_path: Union[str, Path]) -> None:
 def build_database(
     source: Union[str, Path], output: Union[str, Path], *, fingerprint: bool
 ) -> int:
-    """Build ``output`` from scratch from a directory or a ``README.md``.
+    """Build ``output`` from scratch from a directory, a ``README.md`` or a
+    bare ``.jsonl`` file (one collection, as ``arkiv query`` auto-creates
+    beside it).
 
     The database is populated in a dot-prefixed temp file beside ``output``
     (so no source walk or fingerprint ever sees it) and atomically moved over
@@ -1257,28 +1305,37 @@ def build_database(
     Refuses (via :func:`refuse_unexported_writes`) to replace a database
     holding unexported writes. With ``fingerprint``, records the source
     directory's fingerprint so ``arkiv status`` can detect later drift.
-    The result keeps the mode of the database it replaces; a new database
-    follows the umask, as sqlite itself would create it. When ``output`` is
-    a symlink, its target is replaced and the link is left in place. The
-    temp and replace step is :func:`arkiv.bundle._atomic_replace`, the
-    policy bundle writes share.
+    Always records the source's stat signature (taken before the import) in
+    ``_metadata['source_signature']``, which ``arkiv query`` uses to tell
+    whether the auto-db is stale. The result keeps the mode of the database
+    it replaces; a new database follows the umask, as sqlite itself would
+    create it. When ``output`` is a symlink, its target is replaced and the
+    link is left in place. The temp and replace step is
+    :func:`arkiv.bundle._atomic_replace`, the policy bundle writes share.
 
     Returns the number of records imported.
     """
     source = Path(source)
     output = Path(output)
     refuse_unexported_writes(output)
+    is_jsonl = source.suffix.lower() == ".jsonl" and not source.is_dir()
+    # What the freshness checks cover: the directory, or the one file.
+    scope = source if is_jsonl or source.is_dir() else source.parent
+    # Taken before the import, so a file edited while it runs makes the next
+    # check see a difference rather than hide it.
+    signature = _source_signature(scope)
     with _atomic_replace(output, ".db") as tmp:
         db = Database(tmp)
         try:
-            if source.is_dir():
-                directory = source
+            if is_jsonl:
+                count = db.import_jsonl(source)
+            elif source.is_dir():
                 count = db.import_directory(source)
             else:
-                directory = source.parent
                 count = db.import_readme(source)
             if fingerprint:
-                db.store_source_fingerprint(directory)
+                db.store_source_fingerprint(scope)
+            db.store_source_signature(signature)
         finally:
             db.close()
     return count

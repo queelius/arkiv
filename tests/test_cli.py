@@ -738,6 +738,134 @@ class TestAutoDbFreshness:
         assert mtime1 == mtime2
 
 
+class TestAutoDbSignature:
+    """Spec 7 / C2: the auto-db is rebuilt whenever the stat signature of
+    the source set differs, not only when a file is newer than the db."""
+
+    @staticmethod
+    def _archive(tmp_path):
+        d = tmp_path / "arch"
+        d.mkdir()
+        (d / "a.jsonl").write_text('{"content": "alpha"}\n')
+        (d / "b.jsonl").write_text('{"content": "beta"}\n')
+        return d
+
+    @staticmethod
+    def _contents(d):
+        r = run_arkiv("query", str(d), "SELECT content FROM records ORDER BY content")
+        assert r.returncode == 0, r.stderr
+        return [row["content"] for row in json.loads(r.stdout)]
+
+    def test_query_rebuilds_after_delete(self, tmp_path):
+        d = self._archive(tmp_path)
+        assert self._contents(d) == ["alpha", "beta"]
+        (d / "b.jsonl").unlink()
+        assert self._contents(d) == ["alpha"]
+
+    def test_query_rebuilds_after_replace_with_older_mtime(self, tmp_path):
+        import os
+
+        d = self._archive(tmp_path)
+        assert self._contents(d) == ["alpha", "beta"]
+        # Replace with different content, then set the mtime far in the past
+        # (as `cp -p` or a restore from backup would).
+        (d / "b.jsonl").write_text('{"content": "gamma"}\n')
+        os.utime(d / "b.jsonl", (1_000_000_000, 1_000_000_000))
+        assert self._contents(d) == ["alpha", "gamma"]
+
+    def test_query_rebuilds_after_rename(self, tmp_path):
+        d = self._archive(tmp_path)
+        assert self._contents(d) == ["alpha", "beta"]
+        (d / "b.jsonl").rename(d / "c.jsonl")
+        r = run_arkiv(
+            "query", str(d), "SELECT DISTINCT collection FROM records ORDER BY 1"
+        )
+        assert [row["collection"] for row in json.loads(r.stdout)] == ["a", "c"]
+
+    def test_jsonl_query_rebuilds_when_file_changes(self, tmp_path):
+        f = tmp_path / "notes.jsonl"
+        f.write_text('{"content": "one"}\n')
+        r = run_arkiv("query", str(f), "SELECT content FROM records")
+        assert "one" in r.stdout
+        f.write_text('{"content": "two"}\n')
+        r = run_arkiv("query", str(f), "SELECT content FROM records")
+        assert "two" in r.stdout and "one" not in r.stdout
+
+    def test_jsonl_query_reuses_unchanged_db(self, tmp_path):
+        f = tmp_path / "notes.jsonl"
+        f.write_text('{"content": "one"}\n')
+        run_arkiv("query", str(f), "SELECT content FROM records")
+        mtime1 = (tmp_path / "notes.db").stat().st_mtime_ns
+        run_arkiv("query", str(f), "SELECT content FROM records")
+        assert (tmp_path / "notes.db").stat().st_mtime_ns == mtime1
+
+    def test_old_db_without_signature_rebuilds_once(self, tmp_path):
+        from arkiv.database import Database
+
+        d = self._archive(tmp_path)
+        assert self._contents(d) == ["alpha", "beta"]
+        # Simulate an auto-db written by an older arkiv: no signature.
+        db = Database(d / "arkiv.db")
+        db.conn.execute("DELETE FROM _metadata WHERE key = 'source_signature'")
+        db.conn.commit()
+        db.close()
+        ino_before = (d / "arkiv.db").stat().st_ino
+        assert self._contents(d) == ["alpha", "beta"]
+        db = Database(d / "arkiv.db", read_only=True)
+        assert db.get_metadata_value("source_signature") is not None
+        db.close()
+        # Rebuilt once (a new file), then reused.
+        ino_rebuilt = (d / "arkiv.db").stat().st_ino
+        assert ino_rebuilt != ino_before
+        assert self._contents(d) == ["alpha", "beta"]
+        assert (d / "arkiv.db").stat().st_ino == ino_rebuilt
+
+    @pytest.mark.parametrize("fingerprint", [True, False])
+    def test_build_database_always_stores_signature(self, tmp_path, fingerprint):
+        from arkiv.database import Database, _source_signature, build_database
+
+        d = self._archive(tmp_path)
+        out = tmp_path / "out.db"
+        before = _source_signature(d)
+        build_database(d, out, fingerprint=fingerprint)
+        db = Database(out, read_only=True)
+        try:
+            assert db.get_metadata_value("source_signature") == before
+            has_fp = db.get_metadata_value("source_fingerprint") is not None
+        finally:
+            db.close()
+        assert has_fp is fingerprint
+
+    def test_signature_ignores_fixity_and_site(self, tmp_path):
+        from arkiv.database import _source_signature
+
+        d = self._archive(tmp_path)
+        before = _source_signature(d)
+        (d / "FIXITY.sha256").write_text("x\n")
+        (d / "site").mkdir()
+        (d / "site" / "index.html").write_text("<html></html>")
+        assert _source_signature(d) == before
+        (d / "a.jsonl").write_text('{"content": "changed"}\n')
+        assert _source_signature(d) != before
+
+    def test_build_database_from_jsonl_file(self, tmp_path):
+        from arkiv.database import Database, build_database
+
+        f = tmp_path / "notes.jsonl"
+        f.write_text('{"content": "one"}\n')
+        out = tmp_path / "notes.db"
+        assert build_database(f, out, fingerprint=False) == 1
+        db = Database(out, read_only=True)
+        try:
+            rows = db.query("SELECT collection, content FROM records")
+            assert [(r["collection"], r["content"]) for r in rows] == [
+                ("notes", "one")
+            ]
+            assert db.get_metadata_value("source_signature")
+        finally:
+            db.close()
+
+
 # --- Rebuilds from scratch, never over unexported writes (L1, L2, C1) ---
 
 

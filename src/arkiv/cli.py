@@ -3,6 +3,7 @@
 import argparse
 import codecs
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -17,26 +18,25 @@ def _is_db_path(path: Path) -> bool:
     return path.suffix.lower() in _DB_EXTENSIONS
 
 
-def _source_changed_since(source_dir, db_path) -> bool:
-    """True if any canonical source file is newer than the cached db.
-
-    A cheap mtime check (no hashing) used to decide whether an auto-created
-    ``arkiv.db`` is stale and must be rebuilt, so queries honor the
-    authoritative directory form.
+def _source_changed_since(source, db_path) -> bool:
+    """True if the source set no longer matches what the cached db was built
+    from: the stored stat signature is missing or differs from the current
+    one. Catches edits, deletions, renames and replacements with an older
+    mtime. No file is read, so it is cheap enough for every query.
     """
-    from .database import iter_source_files
+    from .database import Database, _source_signature
 
     try:
-        db_mtime = Path(db_path).stat().st_mtime
-    except OSError:
+        db = Database(db_path, read_only=True)
+    except (OSError, sqlite3.Error):
         return True
-    for _rel, p in iter_source_files(source_dir):
-        try:
-            if p.stat().st_mtime > db_mtime:
-                return True
-        except OSError:
-            continue
-    return False
+    try:
+        stored = db.get_metadata_value("source_signature")
+    except sqlite3.Error:
+        return True
+    finally:
+        db.close()
+    return stored is None or stored != _source_signature(source)
 
 
 def cmd_convert(args):
@@ -224,13 +224,8 @@ def _resolve_db(path_str, writable=False):
         return Database(db_path, read_only=not writable)
     elif path.suffix == ".jsonl":
         db_path = path.with_suffix(".db")
-        if not db_path.exists():
-            db = Database(db_path)
-            db.import_jsonl(path)
-            if not writable:
-                db.close()
-                return Database(db_path, read_only=True)
-            return db
+        if not db_path.exists() or _source_changed_since(path, db_path):
+            build_database(path, db_path, fingerprint=False)
         return Database(db_path, read_only=not writable)
     else:
         return Database(path, read_only=not writable)
