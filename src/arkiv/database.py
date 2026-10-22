@@ -4,9 +4,10 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Union
 
 import yaml
 
@@ -292,12 +293,28 @@ class Database:
             },
             metadata_keys=self._load_schema_entries(collection),
         )
-        return self._import_collection(
-            collection,
-            parse_jsonl(path),
-            path=stored.path if stored else None,
-            curated=curated,
-        )
+        with self._transaction():
+            return self._import_collection(
+                collection,
+                parse_jsonl(path),
+                path=stored.path if stored else None,
+                curated=curated,
+            )
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Commit the writes made inside once, at the end; roll every one of
+        them back on any exception, so a failed import changes nothing.
+
+        The helpers called inside (``_import_collection``,
+        ``_save_schema_entries``, ``_store_readme_metadata``) never commit.
+        """
+        try:
+            yield
+        except BaseException:
+            self.conn.rollback()
+            raise
+        self.conn.commit()
 
     def _import_collection(
         self,
@@ -367,7 +384,6 @@ class Database:
                 "collection) VALUES (?, ?, ?, ?, ?)",
                 values,
             )
-        self.conn.commit()
         return count
 
     def import_layout(self, layout: ArchiveLayout) -> int:
@@ -388,33 +404,39 @@ class Database:
         in layout order, so a reordered directory reorders the collections
         (decision 4: rowid order is the collection order; the directory form
         is authoritative). Only a bare ``import_jsonl`` keeps a row in place.
+        The whole import is one transaction: if any collection fails, the
+        database is left exactly as it was.
         """
-        self.conn.executemany(
-            "DELETE FROM _collections WHERE collection = ?",
-            [(source.name,) for source in layout.collections],
-        )
-        total = 0
-        for source in layout.collections:
-            total += self._import_collection(
-                source.name,
-                parse_jsonl(source.file),
-                path=source.path,
-                curated=_curated_view(layout, source),
-                listed=source.listed_description,
+        with self._transaction():
+            self.conn.executemany(
+                "DELETE FROM _collections WHERE collection = ?",
+                [(source.name,) for source in layout.collections],
             )
-        self.conn.execute("DELETE FROM _readmes")
-        for directory, readme in layout.containers.items():
-            self.conn.execute(
-                "INSERT INTO _readmes (dir, frontmatter, body) VALUES (?, ?, ?)",
-                (
-                    directory,
-                    None if readme is None else _dump_frontmatter(readme.frontmatter),
-                    None if readme is None else readme.body,
-                ),
-            )
-        self.conn.commit()
-        if layout.readme is not None:
-            self._store_readme_metadata(layout.readme)
+            total = 0
+            for source in layout.collections:
+                total += self._import_collection(
+                    source.name,
+                    parse_jsonl(source.file),
+                    path=source.path,
+                    curated=_curated_view(layout, source),
+                    listed=source.listed_description,
+                )
+            self.conn.execute("DELETE FROM _readmes")
+            for directory, readme in layout.containers.items():
+                self.conn.execute(
+                    "INSERT INTO _readmes (dir, frontmatter, body) VALUES (?, ?, ?)",
+                    (
+                        directory,
+                        (
+                            None
+                            if readme is None
+                            else _dump_frontmatter(readme.frontmatter)
+                        ),
+                        None if readme is None else readme.body,
+                    ),
+                )
+            if layout.readme is not None:
+                self._store_readme_metadata(layout.readme)
         return total
 
     def load_collections(self) -> List[CollectionRow]:
@@ -615,7 +637,8 @@ class Database:
 
         schema = discover_schema_from_metadata(_metadata_iter())
         stored = self._load_schema_entries(collection)
-        self._save_schema_entries(collection, merge_schema(schema, stored))
+        with self._transaction():
+            self._save_schema_entries(collection, merge_schema(schema, stored))
 
     def _load_schema_descriptions(self, collection: str) -> Dict[str, str]:
         """Load existing schema descriptions for a collection."""
@@ -658,7 +681,9 @@ class Database:
     def _save_schema_entries(
         self, collection: str, entries: Dict[str, SchemaEntry]
     ) -> None:
-        """Replace _schema rows for a collection with the given entries."""
+        """Replace _schema rows for a collection with the given entries.
+
+        Does not commit: the caller owns the transaction."""
         self.conn.execute(
             "DELETE FROM _schema WHERE collection = ?", (collection,)
         )
@@ -682,7 +707,6 @@ class Database:
                     ),
                 ),
             )
-        self.conn.commit()
 
     @staticmethod
     def _read_only_authorizer(action, *_args):
@@ -844,10 +868,13 @@ class Database:
         """
         existing = self._load_schema_entries(collection)
         merged = merge_schema(existing, curated_keys)
-        self._save_schema_entries(collection, merged)
+        with self._transaction():
+            self._save_schema_entries(collection, merged)
 
     def _store_readme_metadata(self, readme: "Readme") -> None:
-        """Store README frontmatter and body in _metadata KV table."""
+        """Store README frontmatter and body in _metadata KV table.
+
+        Does not commit: the caller owns the transaction."""
         upsert = "INSERT OR REPLACE INTO _metadata (key, value) VALUES (?, ?)"
         if readme.frontmatter:
             self.conn.execute(
@@ -855,7 +882,6 @@ class Database:
             )
         if readme.body:
             self.conn.execute(upsert, ("readme_body", readme.body))
-        self.conn.commit()
 
     def _load_readme_metadata(self) -> Optional["Readme"]:
         """Load README data from _metadata table. Returns Readme or None."""

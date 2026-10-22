@@ -393,3 +393,57 @@ def test_corrupt_stored_container_frontmatter_raises_value_error(archive):
     db.conn.execute("UPDATE _readmes SET frontmatter = '- a list'")
     assert db.load_readmes()["sub"].frontmatter == {}
     db.close()
+
+
+_TABLES = ("records", "_schema", "_collections", "_readmes", "_metadata")
+
+
+def _snapshot(db_path: Path):
+    # A separate connection sees only what was committed.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return {
+            table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in _TABLES
+        }
+    finally:
+        conn.close()
+
+
+def test_failed_reimport_leaves_database_unchanged(archive, monkeypatch):
+    import arkiv.database as database
+
+    write(archive / "a.jsonl", '{"content": "a", "metadata": {"k": 1}}\n')
+    write(archive / "sub" / "b.jsonl", '{"content": "b1"}\n{"content": "b2"}\n')
+    readme(archive / "sub", "name: sub\ncontents:\n- path: b.jsonl\n  description: B")
+    readme(archive, "name: one\ncontents:\n- path: a.jsonl\n- path: sub/")
+    db_path = archive.parent / "t.db"
+    db = Database(db_path)
+    db.import_directory(archive)
+    before = _snapshot(db_path)
+
+    # The reimport changes everything; collection a completes, then reading
+    # b.jsonl fails midway.
+    write(archive / "a.jsonl", '{"content": "A", "metadata": {"j": "x"}}\n')
+    readme(archive / "sub", "name: two\ncontents:\n- path: b.jsonl\n  description: C")
+    readme(
+        archive,
+        "name: two\ncontents:\n- path: a.jsonl\n  description: new\n- path: sub/",
+    )
+    real = database.parse_jsonl
+
+    def failing(path):
+        for i, record in enumerate(real(path)):
+            if Path(path).name == "b.jsonl" and i == 1:
+                raise OSError("read failure")
+            yield record
+
+    monkeypatch.setattr(database, "parse_jsonl", failing)
+    with pytest.raises(OSError, match="read failure"):
+        db.import_directory(archive)
+    assert _snapshot(db_path) == before
+    # The connection itself is rolled back too, not just uncommitted.
+    assert [r.description for r in db.load_collections()] == [None, "B"]
+    db.close()
+    assert _snapshot(db_path) == before
+    assert before["_collections"] and before["_readmes"] and before["_metadata"]
