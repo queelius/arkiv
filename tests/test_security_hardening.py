@@ -351,6 +351,30 @@ class TestContentsPathsStayInsideArchive:
         assert db.import_readme(archive / "README.md") == 1
         db.close()
 
+    @pytest.mark.parametrize("entry", ["./x.jsonl", "sub//x.jsonl", "sub/./x.jsonl"])
+    def test_noncanonical_contents_still_import(self, tmp_path, entry):
+        # Hand-written archives (0.4.1) may spell a path non-canonically;
+        # contents entries normalize like bundle member names, then validate.
+        archive = tmp_path / "archive"
+        (archive / "sub").mkdir(parents=True)
+        (archive / "x.jsonl").write_text('{"content": "x"}\n')
+        (archive / "sub" / "x.jsonl").write_text('{"content": "x"}\n')
+        _readme_listing(archive, entry)
+        db = Database(tmp_path / "x.db")
+        assert db.import_readme(archive / "README.md") == 1
+        assert db.query("SELECT collection FROM records") == [{"collection": "x"}]
+        db.close()
+
+    @pytest.mark.parametrize("entry", ["'a/../x.jsonl'", "'./../x.jsonl'", "'/x.jsonl'"])
+    def test_normalizing_does_not_admit_escapes(self, tmp_path, entry):
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        _readme_listing(archive, entry)
+        db = Database(tmp_path / "x.db")
+        with pytest.raises(ValueError, match="unsafe contents path"):
+            db.import_readme(archive / "README.md")
+        db.close()
+
 
 def _assert_clean_cli_error(r, needle):
     assert r.returncode == 1, r.stderr

@@ -10,7 +10,13 @@ from typing import Any, Dict, List, Optional, Union
 import yaml
 
 from .archive import validate_collection_name
-from .bundle import _atomic_replace, _within, iter_source_files, safe_relpath
+from .bundle import (
+    _atomic_replace,
+    _member_key,
+    _within,
+    iter_source_files,
+    safe_relpath,
+)
 from .record import Record, normalize_timestamp, parse_jsonl
 from .schema import (
     SchemaEntry,
@@ -66,11 +72,11 @@ def _resolve_contents_entry(base_dir: Path, archive_root: Path, raw: Any) -> Pat
     unsafe = ValueError(f"unsafe contents path (must stay inside the archive): {raw!r}")
     if not isinstance(raw, str):
         raise unsafe
-    # A directory entry is written ``name/``; drop that one trailing slash.
-    rel = raw[:-1] if raw.endswith("/") else raw
-    # An empty entry names the base directory itself; callers ignore it (as
-    # in 0.4.1). A lone "/" is not empty: it is absolute and stays refused.
-    if raw != "":
+    # Normalize like a bundle member name (``./a`` and ``a//b`` as 0.4.1 read
+    # them; ``a/`` is a directory entry), then validate. The bare ``.`` (from
+    # "", "." or "./") is the base directory itself, which callers ignore.
+    rel = _member_key(raw)
+    if rel != ".":
         try:
             safe_relpath(rel)
         except ValueError:
