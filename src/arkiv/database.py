@@ -306,7 +306,7 @@ class Database:
         *,
         path: Optional[str],
         curated: Optional[CollectionSchema],
-        listed: Iterable[Optional[str]] = (),
+        listed: Optional[str] = None,
     ) -> int:
         """Replace one collection: its records, ``_schema`` rows and
         ``_collections`` row.
@@ -314,9 +314,9 @@ class Database:
         Records are streamed once, each inserted and fed to the one schema
         discovery. Live schema values come only from that discovery; from
         ``curated`` only the curated fields are taken (``merge_collection``).
-        The collection description is the curated one, else the first of
-        ``listed`` with text (the README ``contents`` descriptions, most
-        specific first). Returns the number of records imported.
+        The collection description is the curated one, else ``listed`` (the
+        description of the ``contents`` entry that lists the collection).
+        Returns the number of records imported.
         """
         _validate_collection_name(collection)
         self.conn.execute("DELETE FROM records WHERE collection = ?", (collection,))
@@ -349,7 +349,7 @@ class Database:
         }
         values = (
             path,
-            _first_text(schema.description, *listed),
+            _first_text(schema.description, listed),
             schema.uri if _has_text(schema.uri) else None,
             json.dumps(field_docs) if field_docs else None,
             collection,
@@ -377,25 +377,21 @@ class Database:
         values from the data; curated fields from the root ``schema.yaml``
         entry overlaid by the container's), and its ``_collections`` row. The
         description is the first found of: container ``schema.yaml``, root
-        ``schema.yaml``, container README ``contents``, root README
-        ``contents`` (spec section 3). Then one ``_readmes`` row per container
-        (all earlier rows are replaced) and the root README in ``_metadata``.
-        Returns the number of records imported.
+        ``schema.yaml``, then the ``contents`` entry that lists the collection
+        (the container README's, or the root README's when the root lists it
+        directly; spec section 3). A directory entry's description describes
+        the container, never a collection. Then one ``_readmes`` row per
+        container (all earlier rows are replaced) and the root README in
+        ``_metadata``. Returns the number of records imported.
         """
         total = 0
         for source in layout.collections:
-            container_listed = source.listed_description if source.container else None
-            root_listed = (
-                source.container_description
-                if source.container
-                else source.listed_description
-            )
             total += self._import_collection(
                 source.name,
                 parse_jsonl(source.file),
                 path=source.path,
                 curated=_curated_view(layout, source),
-                listed=(container_listed, root_listed),
+                listed=source.listed_description,
             )
         self.conn.execute("DELETE FROM _readmes")
         for directory, readme in layout.containers.items():

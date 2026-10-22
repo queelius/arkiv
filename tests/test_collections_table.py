@@ -92,22 +92,16 @@ def _precedence_fixture(root: Path, sources) -> None:
     if "container contents" in sources:
         entry += "\n  description: container contents"
     readme(root / "sub", "contents:\n" + entry)
-    entry = "- path: sub/"
-    if "root contents" in sources:
-        entry += "\n  description: root contents"
-    readme(root, "contents:\n" + entry)
+    # The directory entry's description is always present: it describes the
+    # container and must never become the collection's (spec section 3).
+    readme(root, "contents:\n- path: sub/\n  description: the sub directory")
     if "container schema" in sources:
         write(root / "sub" / "schema.yaml", "data:\n  description: container schema\n")
     if "root schema" in sources:
         write(root / "schema.yaml", "data:\n  description: root schema\n")
 
 
-_PRECEDENCE = [
-    "container schema",
-    "root schema",
-    "container contents",
-    "root contents",
-]
+_PRECEDENCE = ["container schema", "root schema", "container contents"]
 
 
 @pytest.mark.parametrize("removed", range(len(_PRECEDENCE) + 1))
@@ -128,13 +122,37 @@ def test_description_precedence(tmp_path, removed):
         assert schema["description"] == expected
 
 
-def test_root_listed_collection_takes_root_contents_description(archive):
+def test_container_entry_description_is_not_a_collection_description(archive):
+    # A container collection with no description of its own gets none, even
+    # when the root's ``sub/`` entry (or the container README) has one.
+    write(archive / "sub" / "a.jsonl")
+    write(archive / "bare" / "b.jsonl")
+    readme(archive / "sub", "description: sub readme\ncontents:\n- path: a.jsonl")
+    readme(
+        archive,
+        "contents:\n- path: sub/\n  description: the sub directory\n"
+        "- path: bare/\n  description: the bare directory",
+    )
+    db = imported(archive)
+    rows = db.load_collections()
+    db.close()
+    assert [(r.name, r.description) for r in rows] == [("a", None), ("b", None)]
+
+
+@pytest.mark.parametrize(
+    "schema_yaml, expected",
+    [("a:\n  description: root schema\n", "root schema"), (None, "listed")],
+)
+def test_root_listed_collection_description(archive, schema_yaml, expected):
+    # Root schema.yaml, then the root contents entry that lists the file.
     write(archive / "a.jsonl")
     readme(archive, "contents:\n- path: a.jsonl\n  description: listed")
+    if schema_yaml is not None:
+        write(archive / "schema.yaml", schema_yaml)
     db = imported(archive)
     (row,) = db.load_collections()
     db.close()
-    assert row.description == "listed"
+    assert row.description == expected
 
 
 def test_key_curation_container_wins_field_by_field(archive):
@@ -273,12 +291,17 @@ def test_import_readme_missing_file_raises(archive):
 
 def test_reimport_replaces_readmes_and_collection_rows(archive):
     write(archive / "sub" / "data.jsonl")
-    readme(archive / "sub", "name: one\ncontents:\n- path: data.jsonl")
-    readme(archive, "contents:\n- path: sub/\n  description: first")
+    readme(archive, "contents:\n- path: sub/")
+    readme(
+        archive / "sub",
+        "name: one\ncontents:\n- path: data.jsonl\n  description: first",
+    )
     db = Database(archive.parent / "t.db")
     db.import_directory(archive)
-    readme(archive / "sub", "name: two\ncontents:\n- path: data.jsonl")
-    readme(archive, "contents:\n- path: sub/\n  description: second")
+    readme(
+        archive / "sub",
+        "name: two\ncontents:\n- path: data.jsonl\n  description: second",
+    )
     db.import_directory(archive)
     rows = db.load_collections()
     readmes = db.load_readmes()
