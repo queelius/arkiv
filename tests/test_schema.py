@@ -830,6 +830,16 @@ class TestValueIdentity:
             "é",
         ]
 
+    def test_string_and_non_string_of_same_text_stay_distinct(self):
+        # Fix round 2: dedup is by type-aware JSON text, so "1" is not 1 and
+        # "true" is not true; the result does not depend on record order.
+        mixed = ["1", 1, "true", True, 1.0]
+        expected = [True, 1, 1.0, "1", "true"]
+        assert self._values(*mixed) == expected
+        assert self._values(*reversed(mixed)) == expected
+        values = self._values(*reversed(mixed))
+        assert [type(v) for v in values] == [bool, int, float, str, str]
+
     def test_cardinality_counts_distinct_json_values(self):
         # 0..9 and 0.0..9.0 are 20 distinct values; one more is too many.
         twenty = list(range(10)) + [float(i) for i in range(10)]

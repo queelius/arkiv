@@ -84,8 +84,9 @@ class CollectionSchema:
 def value_key(value: Any) -> str:
     """The one name of a scalar value (ruling 21): a string is itself, and
     anything else is its JSON text (``true``, ``1``, ``2.5``, ``null``).
-    It names a value in ``value_descriptions`` and identifies it in
-    discovery, so ``1``, ``1.0`` and ``true`` stay distinct."""
+    It names a value in ``value_descriptions`` and orders values within a
+    type; discovery tells values apart by their JSON text instead
+    (``json.dumps``), so ``"1"`` and ``1`` stay two values."""
     return value if isinstance(value, str) else json.dumps(value)
 
 
@@ -171,7 +172,8 @@ class SchemaAccumulator:
         self._field_counts = {name: 0 for name in _STRING_FIELDS}
         self._key_counts: Dict[str, int] = {}
         self._key_types: Dict[str, str] = {}
-        # Distinct scalar values by value_key, or None once untracked.
+        # Distinct scalar values by their JSON text (type-aware, so "1" and 1
+        # are two values), or None once untracked.
         self._key_values: Dict[str, Optional[Dict[str, Any]]] = {}
         self._key_example: Dict[str, Any] = {}
 
@@ -205,7 +207,7 @@ class SchemaAccumulator:
             if values is None:
                 continue
             if isinstance(value, (str, int, float, bool)):
-                values.setdefault(value_key(value), value)
+                values.setdefault(json.dumps(value), value)
                 if len(values) > MAX_ENUM_VALUES:
                     self._key_values[key] = None
             else:
