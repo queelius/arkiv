@@ -747,8 +747,9 @@ The `arkiv` package is also a library for tools that produce and consume archive
   - `media` maps a path relative to `media/` to bytes or to a file path (streamed). `RECOMMENDED_MEDIA_MIMETYPES` lists the media types arkiv's documentation recommends; arkiv checks nothing at runtime.
   - `nested=True` puts each collection in its own container. `datetime` fixes the timestamp, so identical input gives byte-identical output.
   - Writing over an existing archive directory is a re-export ([1.2](#files-other-tools-add)).
-  - Names, paths, media keys, and frontmatter are checked before any record is read. Every file is replaced atomically, a bundle as a whole.
-- `Collection(records, description=None, uri=None, fields={}, keys={})` carries a collection's records and its curated documentation: `fields` documents known fields, and `keys` documents metadata keys by dotted path.
+  - `name`, `description`, and `generator` must be non-empty strings, and `name` and `generator` a single line, since the README's opening paragraph names both.
+  - Names, paths, media keys, collection documentation, and frontmatter are checked before any record is read. Every file is replaced atomically, a bundle as a whole.
+- `Collection(records, description=None, uri=None, fields={}, keys={})` carries a collection's records and its curated documentation: `fields` documents known fields (`mimetype`, `uri`, `content`, `timestamp`; any other key is an error), and `keys` documents metadata keys by dotted path. `description` and `uri` are strings or `None`.
 - `ArchiveResult` has `path`, `form` (`"directory"`, `"zip"`, or `"tar.gz"`), and `record_counts`.
 
 **Bundles and streaming reads.** These are transport primitives. They do not make an archive compliant on their own; `write_archive` does.

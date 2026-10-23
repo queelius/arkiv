@@ -43,7 +43,7 @@ from .bundle import (
 )
 from .errors import ArkivWarning
 from .readme import Readme, parse_readme, render_readme
-from .record import Record, _json_safe, parse_record
+from .record import _STRING_FIELDS, Record, _json_safe, parse_record
 from .render import inject_schema_block, render_schema_details, render_schema_summary
 from .schema import (
     CollectionSchema,
@@ -1029,6 +1029,38 @@ def _check_yaml_extra(key: object, value: object) -> None:
         ) from None
 
 
+def _check_identity(name: object, description: object, generator: object) -> None:
+    """``name``, ``description`` and ``generator`` are each non-empty text;
+    ``name`` and ``generator`` are one line, since :func:`plain_paragraph`
+    puts them in one paragraph."""
+    given = {"name": name, "description": description, "generator": generator}
+    for arg, value in given.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{arg} must be a non-empty string, not {value!r}")
+    for arg in ("name", "generator"):
+        if "\n" in given[arg] or "\r" in given[arg]:
+            raise ValueError(f"{arg} must be one line: {given[arg]!r}")
+
+
+def _check_collection_docs(name: str, coll: "Collection") -> None:
+    """A :class:`Collection`'s documentation is text, and ``fields`` names
+    only the known string fields (metadata keys go in ``keys``)."""
+    for attr in ("description", "uri"):
+        value = getattr(coll, attr)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(
+                f"collection {name!r}: {attr} must be a string or None, "
+                f"not {type(value).__name__}"
+            )
+    unknown = [key for key in coll.fields if key not in _STRING_FIELDS]
+    if unknown:
+        raise ValueError(
+            f"collection {name!r}: fields documents the record fields "
+            f"{', '.join(_STRING_FIELDS)}, not {unknown}; document metadata "
+            "keys in keys"
+        )
+
+
 def _utc_stamp() -> str:
     return _datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1194,11 +1226,16 @@ def write_archive(
     (``site/``, a listed ``notes.pdf``) is kept. A surviving
     ``FIXITY.sha256`` is now stale; regenerating it is longecho's job.
 
-    Names, paths, media keys and frontmatter are validated before any record
-    is read. Files are written atomically, a bundle as a whole; a failure
+    ``name``, ``description`` and ``generator`` must be non-empty strings,
+    and ``name`` and ``generator`` one line. A :class:`Collection`'s
+    ``description`` and ``uri`` are strings or None, and its ``fields`` keys
+    are known string fields (``mimetype``, ``uri``, ``content``,
+    ``timestamp``). Names, paths, media keys, documentation and frontmatter
+    are validated before any record is read. Files are written atomically, a bundle as a whole; a failure
     leaves no stage directory and no directory this call created.
     """
     target = Path(path)
+    _check_identity(name, description, generator)
     extras = dict(frontmatter or {})
     clash = [k for k in extras if k in _OWN_FRONTMATTER]
     if clash:
@@ -1215,6 +1252,8 @@ def write_archive(
         n: v if isinstance(v, Collection) else Collection(records=v)
         for n, v in collections.items()
     }
+    for n, c in docs.items():
+        _check_collection_docs(n, c)
     spec = ArchiveSpec(
         frontmatter={
             "name": name,

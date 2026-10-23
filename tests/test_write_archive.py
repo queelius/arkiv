@@ -493,3 +493,48 @@ def test_reexport_prunes_database_files_in_media(tmp_path):
     assert (out / "media" / "viewer.db").read_bytes() == b"sqlite-ish"
     write(out, media={"x.png": b"p"})
     assert sorted(p.name for p in (out / "media").iterdir()) == ["x.png"]
+
+
+def _never_read():
+    raise AssertionError("a record was read before the arguments were checked")
+    yield {}  # pragma: no cover
+
+
+@pytest.mark.parametrize("arg", ["name", "description", "generator"])
+@pytest.mark.parametrize("bad", [None, "", "   ", 5])
+def test_identity_arguments_must_be_text(tmp_path, arg, bad):
+    # Final review F6: generator=None used to write "generator: null" and
+    # "written by None", and the next export stamped arkiv's generator.
+    with pytest.raises(ValueError, match=arg):
+        write(tmp_path / "arc", {"c": _never_read()}, **{arg: bad})
+    assert not (tmp_path / "arc").exists()
+
+
+@pytest.mark.parametrize("arg", ["name", "generator"])
+def test_name_and_generator_are_one_line(tmp_path, arg):
+    # Final review F6: they are interpolated into the plain-language
+    # paragraph, which must stay one paragraph.
+    with pytest.raises(ValueError, match=arg):
+        write(tmp_path / "arc", {"c": _never_read()}, **{arg: "a\nb"})
+
+
+def test_description_may_span_lines(tmp_path):
+    write(tmp_path / "arc", description="first\nsecond")
+    assert readme(tmp_path / "arc")[0]["description"] == "first\nsecond"
+
+
+@pytest.mark.parametrize(
+    "kw, match",
+    [
+        ({"fields": {"subject": "the subject"}}, "subject"),
+        ({"fields": {"metadata": "m"}}, "metadata"),
+        ({"description": 5}, "description"),
+        ({"uri": ["x"]}, "uri"),
+    ],
+)
+def test_collection_docs_are_checked(tmp_path, kw, match):
+    # Final review F6: a fields key outside the four string known fields was
+    # silently dropped; a non-string description or uri reached the README.
+    with pytest.raises(ValueError, match=match):
+        write(tmp_path / "arc", {"c": Collection(records=_never_read(), **kw)})
+    assert not (tmp_path / "arc").exists()
