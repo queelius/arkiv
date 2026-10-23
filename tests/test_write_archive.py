@@ -578,3 +578,25 @@ def test_broken_old_schema_does_not_block_its_replacement(tmp_path, where):
     (out / where).write_text("key: [unclosed\n")
     with pytest.raises(ValueError):
         Database(tmp_path / "a.db").import_directory(out)
+
+
+def test_any_mapping_is_a_record(tmp_path):
+    # Final review F10: records and nested values may be any Mapping.
+    from types import MappingProxyType
+
+    out = tmp_path / "arc"
+    record = MappingProxyType(
+        {"content": "x", "metadata": MappingProxyType({"k": MappingProxyType({1: 2})})}
+    )
+    write(out, {"c": [record]})
+    assert lines(out / "c.jsonl") == [{"content": "x", "metadata": {"k": {"1": 2}}}]
+
+
+def test_a_key_json_cannot_hold_names_the_record(tmp_path):
+    # Final review F10: a tuple key used to escape as a TypeError.
+    with pytest.raises(ValueError, match=r"collection 'c': record 1"):
+        write(
+            tmp_path / "arc",
+            {"c": [{"content": "ok"}, {"metadata": {(1, 2): 3}}]},
+        )
+    assert not (tmp_path / "arc").exists()

@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,15 +96,17 @@ def normalize_timestamp(ts: Optional[str]) -> Tuple[Optional[str], Optional[str]
 def _json_safe(value: Any) -> Any:
     """A copy of *value* that strict JSON can represent.
 
-    Every non-finite float (``nan``, ``inf``, ``-inf``) inside dicts, lists,
-    and tuples is replaced by ``str(value)``: ``json.dumps`` would otherwise
-    write the non-standard ``NaN``/``Infinity`` tokens, which strict readers
-    (JavaScript's ``JSON.parse``, jq, most other languages) reject. Callers
-    serialize the result with ``allow_nan=False`` so nothing slips through.
+    Every non-finite float (``nan``, ``inf``, ``-inf``) inside mappings,
+    lists, and tuples is replaced by ``str(value)``: ``json.dumps`` would
+    otherwise write the non-standard ``NaN``/``Infinity`` tokens, which
+    strict readers (JavaScript's ``JSON.parse``, jq, most other languages)
+    reject. Callers serialize the result with ``allow_nan=False`` so nothing
+    slips through. Any ``Mapping`` (a ``MappingProxyType``, say) becomes a
+    ``dict``, as JSON holds it.
     """
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {k: _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(v) for v in value]

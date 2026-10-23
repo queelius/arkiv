@@ -1087,7 +1087,11 @@ def _normalized(name: str, records: Iterable[Mapping[str, Any]]) -> Iterator[Rec
     """Decision 10: each record as JSON would hold it, then as a ``Record``,
     one at a time, so the schema describes exactly what the JSONL holds."""
     for i, raw in enumerate(records):
-        data = json.loads(json.dumps(_json_safe(raw), default=str))
+        try:
+            data = json.loads(json.dumps(_json_safe(raw), default=str))
+        except (TypeError, ValueError) as e:
+            # A key JSON cannot hold (a tuple), or a circular reference.
+            raise ValueError(f"collection {name!r}: record {i}: {e}") from None
         if not isinstance(data, dict):
             raise ValueError(
                 f"collection {name!r}: record {i} is not an object "
