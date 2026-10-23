@@ -1,6 +1,6 @@
 """arkiv: Universal personal data format."""
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from .record import Record, normalize_timestamp, parse_record, parse_jsonl
 from .schema import (

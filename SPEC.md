@@ -1,6 +1,6 @@
 # arkiv: Universal Record Format
 
-**Format Version:** 0.2
+**Format Version:** 0.3
 **Specification Status:** Draft
 
 ---
@@ -13,17 +13,30 @@ arkiv is a universal personal data format. It defines:
 2. **An archive format** -- a directory with README.md, schema.yaml, and JSONL files
 3. **A schema convention** -- auto-discovered data dictionary with optional curation
 
-arkiv also provides a reference implementation with a SQLite query layer, CLI, and MCP server. These are described separately in [Part 3](#part-3-reference-implementation) and are not required to produce or consume arkiv archives.
+arkiv also provides a reference implementation with a SQLite query layer, CLI, library, and MCP server. These are described separately in [Part 3](#part-3-reference-implementation) and are not required to produce or consume arkiv archives.
 
 arkiv is not specific to any application. It is a general-purpose format for personal data sovereignty, archival, and interchange.
+
+## Conventions
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174) when, and only when, they appear in all capitals.
+
+[Part 1](#part-1-the-format) (the format) and [Part 2](#part-2-schema-discovery-algorithm) (schema discovery) are **normative**. [Part 3](#part-3-reference-implementation) (the reference implementation) and [Part 4](#part-4-ecosystem) (the ecosystem) are **informative**: they describe one implementation and how it fits with other tools, and impose no requirements.
+
+Terms used in the normative parts:
+
+- A **writer** is any program that produces an archive directory or bundle (an exporter, `arkiv convert`, the `write_archive` function).
+- A **reader** is any program that imports or interprets an archive.
+- A **collection** is one JSONL file of records, as defined in [1.2](#collections).
+- A **container** is a directory inside the archive whose collections are listed by its own README (see [1.2](#containers)).
 
 ---
 
 ## Design Principles
 
 1. **Permissive input, best-effort processing.** Any valid JSON object is a valid record. Accept everything, preserve everything, process what you can.
-2. **The archive is the source of truth.** arkiv archives exist in two interconvertible forms -- a directory (README.md + schema.yaml + *.jsonl) and a database (single SQLite file). Both represent the same data. In normal use they stay in sync via `arkiv convert`. If they diverge, the directory form is authoritative.
-3. **Standards over conventions.** MIME types (not custom type enums), URIs (not custom path formats), ISO 8601 (not custom date formats), SQL (not a custom query language).
+2. **The directory is the archive.** README.md, schema.yaml, the JSONL files, and `media/` are the archive. A database built from them is a derived, regenerable view. In normal use the two stay in sync via `arkiv convert`. If they diverge, the directory form is authoritative.
+3. **Standards over conventions.** MIME types (not custom type enums), URIs (not custom path formats), RFC 3339 / ISO 8601 (not custom date formats), SQL (not a custom query language).
 4. **Document-oriented, not relational.** Each record is a self-contained resource. Denormalize at export time from relational sources.
 5. **No required fields.** The format imposes no schema. Metadata is freeform JSON. Applications decide what fields they need.
 
@@ -31,25 +44,47 @@ arkiv is not specific to any application. It is a general-purpose format for per
 
 # Part 1: The Format
 
-This section fully specifies the arkiv format. It is sufficient to produce and consume arkiv archives without the reference implementation or any specific programming language.
+This part fully specifies the arkiv format. It is sufficient to produce and consume arkiv archives without the reference implementation or any specific programming language.
 
 ## 1.1 Record Format
 
-Each line in a JSONL file is one record. A record is a JSON object with these conventional top-level fields:
+Each line in a JSONL file is one record. A JSONL file MUST be UTF-8. A reader MUST ignore a leading UTF-8 byte order mark. A record is a JSON object with these conventional top-level fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `mimetype` | string | Standard MIME type (`text/plain`, `audio/wav`, `image/jpeg`, etc.) |
 | `uri` | string | URI reference (`file://`, `http://`, `s3://`, `data:`, etc.) |
 | `content` | string | Inline text content |
-| `timestamp` | string | ISO 8601 datetime. The reference implementation normalizes a zoned timestamp (offset or `Z`) to canonical UTC in the database `timestamp` column so that lexicographic order equals chronological order and `--since`/`--until` slices are correct; the exact original string is preserved (in `timestamp_original`) and written back on export, so the directory form is lossless. Naive (zoneless) timestamps are left as-is. |
+| `timestamp` | string | A date or date-time; see [Timestamps](#timestamps) |
 | `metadata` | object | Freeform JSON -- everything domain-specific |
 
 **All fields are optional.** A record with only `metadata` is valid. A record with only `content` is valid. An empty object `{}` is valid.
 
-These five fields are the **known fields**. Any other top-level key is an **unknown field** -- implementations SHOULD merge unknown fields into `metadata` on import, preserving the original data while normalizing the structure. If an unknown top-level field collides with a key already present inside `metadata`, the explicit `metadata` value wins (the structured value is authoritative and is not clobbered by a stray top-level field of the same name).
+These five fields are the **known fields**. Any other top-level key is an **unknown field**. A reader SHOULD merge unknown fields into `metadata` on import, preserving the original data while normalizing the structure. If an unknown top-level field collides with a key already present inside `metadata`, the explicit `metadata` value MUST win: the structured value is authoritative and is not clobbered by a stray top-level field of the same name.
 
-A known field with a value of the wrong type (a `metadata` that is not an object, or a `mimetype`, `uri`, `content`, or `timestamp` that is not a string) is treated as an unknown field and moved into `metadata` under its own name. A `null` known field is the same as an absent one.
+A known field with a value of the wrong type (a `metadata` that is not an object, or a `mimetype`, `uri`, `content`, or `timestamp` that is not a string) MUST be treated as an unknown field and moved into `metadata` under its own name. A `null` known field is the same as an absent one.
+
+A writer MUST write strict JSON (RFC 8259). Values JSON cannot represent (`NaN`, `Infinity`) MUST NOT appear; a writer SHOULD write them as the strings `"nan"`, `"inf"`, `"-inf"`.
+
+### Timestamps
+
+A `timestamp` is either **zoned** or not.
+
+A zoned timestamp is an [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) `date-time`, with these relaxations and limits:
+
+- a single space MAY replace the `T` between date and time (what many languages print by default);
+- the fraction of a second MAY have 1 to 9 digits;
+- the zone is `Z`, `z`, or `+HH:MM` / `-HH:MM`;
+- the separator is `T` or a space only (a lowercase `t` is not accepted), the seconds field is `00` to `59` (no leap second), and the instant MUST fall between years 0001 and 9999 once converted to UTC.
+
+Examples: `2024-01-15T10:30:00Z`, `2024-01-15 10:30:00.5+01:00`, `2024-01-15T10:30:00.123456789-05:00`.
+
+The **canonical form** of a zoned timestamp is its instant in UTC, written as `YYYY-MM-DDTHH:MM:SS.ffffffZ`: always six fraction digits, always `Z`. Fraction digits beyond six are truncated, not rounded. In canonical form, string order equals chronological order.
+
+- A reader that orders, compares, or filters timestamps MUST compare zoned timestamps in canonical form. Bounds given by a user (such as `--since` and `--until`) MUST be normalized the same way before comparison.
+- A reader MUST NOT change the `timestamp` string written in the directory form. A round trip through any other form MUST give back the exact original string.
+- Any other value (a naive date-time such as `2024-01-15T10:30:00`, a date such as `2024-01-15`, an ISO 8601 basic-format value such as `20240115T103000Z`, an offset without a colon such as `+0500`, a time without seconds) is not zoned. A reader MUST keep it as given and MUST NOT invent a zone for it. Such values are outside the canonical form, and their order relative to zoned timestamps is undefined.
+- A writer SHOULD write zoned timestamps.
 
 ### Content encoding
 
@@ -61,7 +96,7 @@ If both `content` and `uri` are present, they refer to the same resource -- `con
 
 ### Error handling
 
-Lines that are not valid JSON SHOULD be silently skipped. JSON values that are not objects (arrays, strings, numbers) SHOULD be silently skipped. Implementations MUST NOT fail on malformed input -- best-effort processing is a design principle.
+Lines that are not valid JSON SHOULD be silently skipped. JSON values that are not objects (arrays, strings, numbers) SHOULD be silently skipped. A reader MUST NOT fail on a malformed record: best-effort processing is a design principle.
 
 ### Examples
 
@@ -97,20 +132,20 @@ archive/
 ├── schema.yaml         # Data dictionary (auto-generated, hand-curatable)
 ├── conversations.jsonl # Collection: one JSONL file per logical group
 ├── bookmarks.jsonl     # Collection
-├── media/              # Referenced files (audio, images, video)
-│   ├── podcast-001.wav
-│   └── photo.jpg
-└── archive.db          # Optional: SQLite derived view (regenerable)
+├── media/              # Files records refer to (audio, images, documents)
+│   ├── audio/podcast-001.wav
+│   └── photos/photo.jpg
+└── arkiv.db            # Optional: SQLite view (derived, regenerable)
 ```
 
-With `--nested` export, each collection gets its own subdirectory:
+Collections may also sit in **containers**, one subdirectory each with its own README.md and schema.yaml:
 
 ```
 archive/
-├── README.md           # Top-level archive identity
-├── schema.yaml         # Full data dictionary (convenience copy; per-collection files are authoritative on reimport)
-├── conversations/      # Per-collection subdirectory
-│   ├── README.md
+├── README.md           # Top-level archive identity; lists the containers
+├── schema.yaml         # Data dictionary for every collection
+├── conversations/      # A container
+│   ├── README.md       # Lists conversations.jsonl
 │   ├── schema.yaml
 │   └── conversations.jsonl
 └── bookmarks/
@@ -119,100 +154,255 @@ archive/
     └── bookmarks.jsonl
 ```
 
-In both layouts, the top-level README and schema.yaml cover the full archive. Nested collection READMEs contain per-collection metadata and a detailed schema table.
+Both layouts are the same archive to a reader. A writer that re-exports an archive SHOULD keep each collection at the path it was read from.
 
-**The source of truth is the archive directory** -- specifically the JSONL files, README.md, and schema.yaml. The SQLite database is derived and can always be regenerated from these files.
+A writer SHOULD produce a complete archive:
 
-Each `.jsonl` file is a **collection**. The collection name is the filename stem (e.g., `conversations.jsonl` → collection `conversations`).
+- a `README.md` with the frontmatter of [1.3](#13-readmemd-archive-identity), whose `contents` lists every collection (or every container) with its description;
+- a `schema.yaml` in the shape of [1.4](#14-schemayaml-data-dictionary), and one in each container;
+- one UTF-8 JSONL file per collection, holding records as in [1.1](#11-record-format); a collection with no records is an empty file;
+- the files records refer to, under `media/`.
 
-**Collection identity must be unique within an archive.** Because the name is the bare stem, a flat `data.jsonl` and a nested `data/` (whose JSONL is `data/data.jsonl`) both resolve to collection `data`, as do two `contents` entries pointing at same-stem files in different directories. Implementations MUST treat this as an error rather than silently overwriting one collection with the other. Rename one source so each collection name is distinct.
+The reference implementation's `write_archive` ([3.4](#34-library-api)) writes exactly this.
 
-**Merging archives is a directory-level operation.** There is no merge mode in `arkiv convert`; to combine two archives, concatenate their JSONL files (`cat a/conversations.jsonl b/conversations.jsonl > merged/conversations.jsonl`) and reconcile any same-named collections by hand before converting. This keeps merge semantics explicit and visible in plain files rather than hidden in tooling.
+### The directory and the database
+
+The directory form is the archive. A database (or any other index) built from it is a derived, regenerable view: deleting it loses nothing, and rebuilding it from the directory gives the same data. If the two diverge, the directory form is authoritative.
+
+There is one exception. An implementation MAY accept writes into the database form (the reference implementation does, with `arkiv mcp --writable`). Such writes exist only in the database until they are exported into a directory. An implementation that accepts them MUST NOT rebuild the database from the directory while it holds writes not yet exported.
+
+### Collections
+
+Which `.jsonl` files are collections is decided by one rule:
+
+1. If the root README.md has frontmatter with a `contents` key, `contents` is authoritative. Each entry whose `path` names a `.jsonl` file is a collection, in listed order. Each entry whose `path` names a directory is a container, expanded in place (see [Containers](#containers)). An explicit empty list (or `null`) means the archive has no collections.
+2. Otherwise (no README, or a README without `contents`), every regular `*.jsonl` file directly in the archive root is a collection, in name order.
+
+Further rules:
+
+- The `.jsonl` suffix is matched case-sensitively: `DATA.JSONL` is not a collection.
+- An entry that names anything else (a `notes.pdf`, a link to `schema.yaml`, a missing path, a `.jsonl.gz` file) is information for readers. A reader MUST NOT import it as a collection and MUST keep it in `contents` on re-export.
+- `contents` MUST be a list. An entry is a mapping with a `path` and MAY carry a `description` and other keys; a reader MUST keep every key of an entry on re-export. An entry without a `path` is ignored.
+- Compressed collections (`.jsonl.gz`) are not part of the directory form.
+- Hidden files (names starting with `.`) and symbolic links are never collections when scanning.
+
+### Containers
+
+A container is a directory named by a root `contents` entry. Its own README.md lists its collections by the same rule: its `contents` `.jsonl` entries, in order, with paths relative to the container. A container with no README, or with a README that has no `contents`, falls back to its root-level `*.jsonl` files in name order.
+
+Containers nest one level only. A directory entry inside a container's README is kept in its `contents` but is not imported; a reader SHOULD warn about it.
+
+A container's README describes the directory, not a collection: its frontmatter `description` is never a collection's description.
+
+### Paths
+
+Every path in `contents`, and every member name in a bundle, MUST be a relative POSIX path. A reader MUST refuse a path that is absolute, contains a `..` component, a backslash, or a NUL character, or resolves (following symbolic links) outside the archive. A reader MUST also refuse a README.md or schema.yaml that resolves outside the archive. Readers normalize `./a` and `a//b` to `a` and `a/b` before checking; a path ending in `/` names a directory.
+
+A writer MUST write each collection at a path that ends in `<name>.jsonl`, where `<name>` is the collection name, and that does not start with `media/` or `site/`.
+
+### Collection names
+
+A collection's name is its file stem: `conversations.jsonl` is collection `conversations`, and so is `sub/conversations.jsonl`.
+
+A collection name MUST be a non-empty string that is not only whitespace, contains no `/` or `\`, does not start with `.`, and is not an OS-reserved device name (`con`, `prn`, `aux`, `nul`, `com1` to `com9`, `lpt1` to `lpt9`, in any case).
+
+Collection names MUST be unique within an archive. A flat `data.jsonl` and a container's `data/data.jsonl` both resolve to collection `data`, as do two `contents` entries pointing at same-stem files in different directories, or the same file listed twice. A reader MUST treat this as an error rather than overwrite one collection with the other. Rename one source so each collection name is distinct.
+
+The names `media` and `site` are **reserved**: they name directories with a fixed meaning in the archive root. Two names that differ only by case or Unicode normalization (compared after NFC normalization and case folding) collide on macOS and Windows filesystems.
+
+- A writer MUST refuse a reserved collection name and MUST refuse two names that collide this way.
+- A reader SHOULD accept both, with a warning, so that older archives still import.
+
+### Media
+
+Files that records refer to, such as audio, images, and documents, live under `media/`. A record refers to one with a `file://media/...` URI and SHOULD give its `mimetype`. The `media/` directory belongs to the archive: a writer that re-exports into the same directory MAY delete files under `media/` that are not in the new media set, so that a deletion upstream sticks.
+
+- Writers SHOULD prefer formats on longecho's durable list, the definition of a format that will still open decades from now. Run `longecho formats` to see it, or read https://queelius.github.io/longecho/spec/. This document does not copy the list.
+- Writers SHOULD keep `media/` at most two directory levels deep (`media/<kind>/<file>`). longecho does not inspect deeper directories unless they have their own README, and reports them with a `not-inspected` warning. A content-addressed layout such as `media/ab/cd/<hash>` triggers it.
+
+### Bundles
+
+A bundle is the directory form packed as `.zip` (DEFLATE) or `.tar.gz` (also `.tgz`) for transport. It is a durable file, but it is not self-describing: tools that read directories (longecho, file browsers, people) cannot see inside it.
+
+- A writer SHOULD write the directory form. A bundle meant to be found by such tools SHOULD sit in a directory that has its own README.
+- A bundle's member names follow the [path rules](#paths). A reader MUST refuse a bundle with a member that would land outside the target, a link or device member, or two members that collide after normalization (including case and Unicode normalization).
+- A bundle carries the directory form only. A writer SHOULD NOT pack a derived database from the archive root (`.db`, `.sqlite`, `.sqlite3`) or hidden (dot-prefixed) entries.
+
+### Files other tools add
+
+Some files in an archive are not records and not written by arkiv. `FIXITY.sha256` at an archive root (from longecho fixity) and a `site/` directory (from a viewer or `longecho build`) are the known ones.
+
+- They are not collections.
+- A writer that re-exports into an existing archive directory MAY delete the previous collection files it no longer writes (those the previous README listed, or the scan found), and MAY prune `media/` as described above. It MUST NOT delete any other file. `site/`, `FIXITY.sha256`, a listed `notes.pdf`, and unlisted files all survive. A surviving `FIXITY.sha256` is then stale; regenerating it is the fixity tool's job.
+
+### Merging archives
+
+Merging archives is a directory-level operation. There is no merge mode in `arkiv convert`; to combine two archives, concatenate their JSONL files (`cat a/conversations.jsonl b/conversations.jsonl > merged/conversations.jsonl`) and reconcile any same-named collections by hand before converting. This keeps merge semantics explicit and visible in plain files rather than hidden in tooling.
 
 ---
 
 ## 1.3 README.md (Archive Identity)
 
-Every arkiv archive SHOULD have a `README.md` with YAML frontmatter. This makes archives self-describing and human-readable.
+Every arkiv archive SHOULD have a `README.md` with YAML frontmatter. This makes archives self-describing and human-readable. Frontmatter is a YAML mapping between a first line `---` and the next line `---`; the rest of the file is the markdown body.
 
 ```markdown
 ---
-name: Alex's personal data archive
-description: Conversations, bookmarks, and writings
-datetime: 2026-02-16
-generator: arkiv v0.1.1
-arkiv_format: "0.2"
+name: Alex's mail
+description: Email from 2024
+datetime: '2026-10-23T00:00:00Z'
+generator: mail-memex 0.3.0
+uri_scheme: mail-memex
+arkiv_format: '0.3'
 contents:
-  - path: conversations.jsonl
-    description: ChatGPT and Claude conversations 2022-2025
-  - path: bookmarks.jsonl
-    description: Browser bookmarks and annotations
+- path: email.jsonl
+  description: An RFC 2822 email message.
+- path: notes.pdf
+  description: How this export was made
+arkiv_writer: arkiv 0.5.0
 ---
 
-# Alex's Personal Data Archive
+This is Alex's mail, a personal data archive written by mail-memex 0.3.0 in the arkiv format. Each .jsonl file is one collection, with one JSON object per line, and any text editor can open it; schema.yaml describes the fields.
 
-This archive contains personal data exported from various tools...
+<!-- arkiv:schema:begin -->
+## Collections
+
+| Collection | Records | Keys |
+| --- | --- | --- |
+| email | 25 | subject, folder, message_id |
+<!-- arkiv:schema:end -->
 ```
 
-Note: the `generator` field tracks the package version of the tool that created the archive, while `arkiv_format` tracks the format specification version. These may differ if the package is updated but the format version remains stable.
+Here `email.jsonl` is a collection and `notes.pdf` is information for readers ([1.2](#collections)).
 
-### Frontmatter fields (by convention)
+### Frontmatter fields
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `name` | string | Human-readable name of the archive |
 | `description` | string | Brief description |
-| `datetime` | string | ISO 8601 date of the most recent export (or the time preserved in stored frontmatter) |
-| `generator` | string | Tool and version that created this archive |
-| `arkiv_format` | string | Format version (e.g., `"0.2"`) |
-| `contents` | array | List of `{path, description}` entries for each collection |
+| `datetime` | string | When the archive was produced (RFC 3339 or ISO 8601) |
+| `generator` | string | The tool and version that produced the data, such as `mail-memex 0.3.0` |
+| `arkiv_format` | string | Version of this specification the archive follows (`"0.3"`) |
+| `contents` | array | The collections and containers (see [1.2](#collections)), each a mapping with `path` and optional `description` |
+| `arkiv_writer` | string | The arkiv implementation and version that last wrote these files, such as `arkiv 0.5.0` |
+| `uri_scheme` | string | The URI scheme the producer uses in record `uri` values, such as `mail-memex` |
 
-All keys are optional. Unknown keys MUST be preserved on roundtrip. The `contents` entries control which JSONL files are part of the archive and their ordering.
+All keys are optional for a reader. Rules for writers and readers:
 
-### Name resolution cascade
+- A reader MUST preserve unknown keys on a round trip, and every key of every `contents` entry.
+- A writer MUST write `arkiv_format: "0.3"`.
+- `generator` belongs to the producer. A writer that re-exports an archive MUST keep an existing `generator` as it is, and SHOULD write its own name there only when the archive has none. It SHOULD record itself in `arkiv_writer` instead.
+- A writer that re-exports an archive SHOULD keep its stored `datetime`, and stamp the current time only when there is none.
+- Frontmatter values SHOULD be plain YAML data (strings, numbers, booleans, null, lists, mappings), so that any YAML reader can load them.
 
-If `name` is not in frontmatter, implementations SHOULD fall back to the first `# Heading` in the body, then the directory name.
+A container's README uses the same format. Its `contents` lists the container's collections relative to the container directory.
 
-If `description` is not in frontmatter, implementations SHOULD fall back to the first paragraph of the body.
+### Body
+
+A writer that generates a README body SHOULD open it with a plain-language paragraph: what the archive is, which tool wrote it, and that the `.jsonl` files open in any text editor. The README then works for a reader with none of today's tools.
+
+A writer MAY embed generated schema tables in the body between the lines `<!-- arkiv:schema:begin -->` and `<!-- arkiv:schema:end -->`. On re-export it MUST replace only the text between these sentinels and MUST keep the rest of the body.
+
+### Name and description
+
+If `name` is not in frontmatter, a reader SHOULD fall back to the first level-one heading (`# Heading`) in the body, then to the directory name.
+
+If `description` is not in frontmatter, a reader SHOULD fall back to the first paragraph of the body.
+
+An archive's identity always comes from its own README, never from a parent directory's README. The same holds for each container.
 
 ---
 
 ## 1.4 schema.yaml (Data Dictionary)
 
-A `schema.yaml` sits alongside the JSONL files and describes the metadata structure of each collection. It is a **data dictionary** -- a summary of observed metadata keys, not a validation schema. It cannot enforce types or reject records.
+A `schema.yaml` sits beside the README and describes each collection. It is a **data dictionary**: a summary of observed fields and metadata keys, augmented with human-written descriptions. It is not a validation schema. It cannot enforce types or reject records, and a reader MUST NOT reject records because of it.
+
+### Shape
+
+The top level is a mapping from collection name to a collection entry, and holds nothing else. A writer MUST write only collection entries at the top level.
 
 ```yaml
 # Auto-generated by arkiv. Edit freely.
-conversations:
-  record_count: 12847
+email:
+  description: An RFC 2822 email message.
+  uri: mail-memex://email/<message_id>
+  record_count: 25
+  fields:
+    mimetype:
+      count: 25
+    content:
+      description: Plain-text body.
+      count: 25
+    timestamp:
+      count: 25
   metadata_keys:
-    role:
-      description: "Speaker identity"
+    subject:
+      description: Subject line.
       type: string
-      count: 12847
-      values: [user, assistant]
-    conversation_id:
+      count: 25
+      example: Hello
+    folder:
+      description: Mailbox folder.
       type: string
-      count: 12847
-      example: "abc-123"
-    source:
-      description: "Which AI assistant"
+      count: 25
+      values:
+      - inbox
+      - sent
+      value_descriptions:
+        sent: Sent by me.
+    message_id:
       type: string
-      count: 12847
-      values: [chatgpt, claude]
+      count: 25
+      example: <a@example.org>
 ```
 
-### Schema entry fields
+**Collection entry:**
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | string | JSON type (see [type vocabulary](#type-vocabulary)) |
-| `count` | integer | How many records have this metadata key |
-| `values` | array | Enumerated values (for low-cardinality keys, threshold ≤ 20) |
-| `example` | any | One example value (for high-cardinality keys, when `values` is absent) |
-| `description` | string | Human-curated description |
+| Key | Kind | Description |
+|-----|------|-------------|
+| `description` | curated | What a record in this collection is |
+| `uri` | curated | A URI template for its records, such as `mail-memex://email/<message_id>` |
+| `record_count` | live | Number of records |
+| `fields` | mixed | The known fields (`mimetype`, `uri`, `content`, `timestamp`) present in the data, each with a live `count` and an optional curated `description` |
+| `metadata_keys` | mixed | One entry per flattened metadata key (see [Part 2](#part-2-schema-discovery-algorithm)) |
 
-The `values` and `example` fields are mutually exclusive in auto-generated schemas: low-cardinality keys get `values`, high-cardinality keys get `example`. Both may coexist in hand-edited schema.yaml.
+**Metadata key entry:**
+
+| Key | Kind | Description |
+|-----|------|-------------|
+| `type` | live | JSON type (see [type vocabulary](#type-vocabulary)) |
+| `count` | live | How many records have this key |
+| `values` | live | The distinct values, for a low-cardinality scalar key |
+| `example` | live | One example value, when `values` is absent |
+| `description` | curated | What the key means |
+| `value_descriptions` | curated | A mapping from a value (as a string) to what it means. It MAY name values absent from the data. |
+
+A writer SHOULD omit a curated field that has no text, and a `fields` entry for a known field with no records and no description.
+
+### Live and curated fields
+
+**Live** fields (`record_count`, `fields.*.count`, `type`, `count`, `values`, `example`) describe the data. A writer MUST recompute them from the records every time it writes `schema.yaml`; a value found in an existing `schema.yaml` MUST NOT override them.
+
+**Curated** fields (`description` at every level, `uri`, `value_descriptions`) are written by people. A reader MUST keep them across a round trip.
+
+A metadata key documented in `schema.yaml` but absent from the data is kept with `count: 0` if it carries a `description` or at least one `value_descriptions` entry with text. A writer SHOULD drop any other such key.
+
+### Reading loosely
+
+- A top-level entry that is not a mapping, or is a mapping with none of the collection keys above, is not a collection entry. A reader MUST skip it and SHOULD warn. (A 0.2 kind-keyed file, `{scheme, counts, kinds}`, therefore contributes nothing; its records still import.)
+- A field with the wrong type (a `description` that is not a string, a `count` that is not an integer, a `values` that is not a list) MUST be treated as absent.
+- A metadata key entry that is not a mapping is skipped.
+- Invalid YAML is an error for the file, never for the records.
+- A `values` list in a 0.2 file was curated. A reader SHOULD read it as `value_descriptions` keys with no text, so nothing the curator wrote is lost; since those keys have no text, a writer then drops them.
+
+### Containers and precedence
+
+A container's `schema.yaml` describes the container's collections; the root `schema.yaml` describes every collection. When the same curated item appears in several places, the most specific one wins:
+
+- A collection's `description`: the container's `schema.yaml`, then the root `schema.yaml`, then the container README's `contents` entry, then the root README's `contents` entry. The first one found is used.
+- A metadata key's curated fields: the container's `schema.yaml` over the root's, field by field.
+
+On export a writer SHOULD write a collection's description both to `schema.yaml` and to the `contents` entry that lists it, so all readers agree afterwards.
 
 ### Type vocabulary
 
@@ -229,20 +419,6 @@ The `type` field uses standard JSON type names:
 
 If a metadata key has mixed types across records, the type of the first **non-null** occurrence is used (`null` only if every observed value is null). This keeps `type` consistent with the `example` field, which is likewise the first non-null value.
 
-### Merge-on-import semantics
-
-When an implementation imports a README.md with a sibling `schema.yaml`, the two sources are merged:
-
-| Field | Source | Behavior |
-|-------|--------|----------|
-| `type` | Data | Always recomputed from JSONL records |
-| `count` | Data | Always recomputed from JSONL records |
-| `description` | schema.yaml | Preserved across reimports |
-| `values` | schema.yaml if present, else data | Curated values override auto-computed for enumerable keys (at most 20 distinct scalar values); a high-cardinality key keeps its discovered `example`. |
-| `example` | Data | Recomputed from JSONL records |
-
-Keys present in schema.yaml but not in the data are preserved with `count: 0`. This allows schema.yaml to document keys that may appear in future data.
-
 ---
 
 ## 1.5 Unknown Fields and Extensibility
@@ -250,30 +426,42 @@ Keys present in schema.yaml but not in the data are preserved with `count: 0`. T
 arkiv is designed for forwards compatibility:
 
 - **Records:** Unknown top-level keys are merged into `metadata`. No data is lost.
-- **README frontmatter:** Unknown keys are preserved on roundtrip. Implementations MUST NOT strip unrecognized frontmatter.
-- **schema.yaml:** Unknown fields within entries are ignored but preserved if possible.
+- **README frontmatter:** Unknown keys MUST be preserved on a round trip. A reader MUST NOT strip unrecognized frontmatter.
+- **schema.yaml:** Unknown keys within entries are ignored.
 
 ### Format versioning
 
-The `arkiv_format` field in README frontmatter identifies which version of this specification the archive conforms to. Implementations SHOULD include it on export. Implementations SHOULD accept archives without it (treating them as format version 0.1).
+The `arkiv_format` field in README frontmatter identifies which version of this specification the archive follows. A writer MUST write it. A reader MUST accept `"0.2"`, `"0.3"`, and a missing value. For any other value a reader SHOULD warn and read the archive as 0.3.
 
-If the known fields set (`mimetype`, `uri`, `content`, `timestamp`, `metadata`) changes in a future version, the format version will increment.
+If the set of known fields (`mimetype`, `uri`, `content`, `timestamp`, `metadata`) changes, the format version will increment.
+
+**What changed in 0.3.** Every 0.2 archive is readable as 0.3. The changes:
+
+- `schema.yaml` has one normative shape ([1.4](#14-schemayaml-data-dictionary)): only collections at the top level; new collection keys `description`, `uri`, `fields`; new key-level `value_descriptions`. `values` is now live, so a curated 0.2 `values` list is read as `value_descriptions` keys.
+- One rule decides what a collection is ([1.2](#collections)): a `contents` key is authoritative when present, and without one every root `*.jsonl` file is a collection. Containers and their READMEs are part of the archive and survive a round trip.
+- Collection names `media` and `site` are reserved, and names that collide by case or normalization are refused by writers.
+- Zoned timestamps have a defined grammar and canonical form ([1.1](#timestamps)).
+- New frontmatter keys `arkiv_writer` and `uri_scheme`. A re-export keeps the producer's `generator` and `datetime`.
+- Re-export into an existing directory removes stale collection files and prunes `media/`, and keeps every other file.
 
 ---
 
 # Part 2: Schema Discovery Algorithm
 
-This section specifies the algorithm for auto-generating schema entries from JSONL data. Implementations that produce schema.yaml SHOULD follow this algorithm for interoperability.
+This part specifies the algorithm for computing the live fields of `schema.yaml` from JSONL data. A writer that produces `schema.yaml` MUST follow it, so that two writers describe the same data the same way.
 
 ## 2.1 Scanning
 
-For each record in the JSONL file:
-1. Extract the `metadata` object (skip records without metadata)
-2. Flatten nested objects into dotted leaf keys (see 2.1.1)
-3. For each flattened key-value pair:
+For each record in a collection:
+
+1. Increment the collection's `record_count`.
+2. For each of the known fields `mimetype`, `uri`, `content`, `timestamp` that is present after the parsing rules of [1.1](#11-record-format) (not absent, not `null`, not moved into `metadata` for its type), increment that field's `count`.
+3. Extract the `metadata` object (skip the rest for a record without metadata).
+4. Flatten nested objects into dotted leaf keys (see 2.1.1).
+5. For each flattened key-value pair:
    - Increment the count for this key
    - Record the JSON type of the value (using the [type vocabulary](#type-vocabulary))
-   - Track unique values for enumeration (see below)
+   - Track distinct values for enumeration (see 2.2)
 
 ### 2.1.1 Flattening nested objects
 
@@ -293,64 +481,69 @@ role = "user"
 
 Rules:
 
-- **Nested dicts** expand into dotted paths. The container key itself does NOT appear in the schema; only its leaves do.
+- **Nested objects** expand into dotted paths. The container key itself does NOT appear in the schema; only its leaves do.
 - **Arrays** are leaves, not traversed. An array-valued key produces one schema entry with `type: array`. Array indices (`tags.0`, `tags[0]`) are never schema keys.
-- **Empty nested dicts** (`{}`) have no leaves and produce no schema entries.
+- **Empty nested objects** (`{}`) have no leaves and produce no schema entries.
 - **Scalars** (string, number, boolean, null) pass through as leaves.
 
 **Caveat: literal dots in source keys.** If a source record has a metadata key that contains a literal dot (e.g. `"user.name": "alice"`), it becomes indistinguishable from a nested path (`{"user": {"name": "alice"}}`) in the resulting schema. The schema is a description of what appears in the data, not a query grammar. Consumers that need to disambiguate should inspect the underlying JSONL records directly. This is rare enough in practice that arkiv does not engineer around it.
 
 ## 2.2 Value enumeration
 
-For each metadata key, track its unique values:
-- **Scalar values** (string, number, boolean): add to the set of unique values
-- **Non-scalar values** (array, object, null): stop tracking values for this key; use `example` instead
-- **Mixed types**: if a key has both scalar and non-scalar values across records, stop tracking
+For each metadata key, track its distinct values:
 
-If the number of unique values exceeds **20** (the enumeration threshold), stop tracking and use `example` instead.
+- **Scalar values** (string, number, boolean): add to the set of distinct values. Two values are the same when they are equal JSON values. An implementation MAY also treat a boolean and a number that compare equal in its language (`true` and `1`, `false` and `0`) as the same value, and `1` and `1.0` as the same number; the reference implementation does. A producer that needs them kept apart should not mix booleans and numbers under one key.
+- **Non-scalar values** (array, object, null): stop tracking values for this key; use `example` instead.
+- **Mixed types**: if a key has both scalar and non-scalar values across records, stop tracking.
 
-When values are tracked: if all values are strings, sort them lexicographically. Otherwise, list them in arbitrary order.
+If the number of distinct values exceeds **20** (the enumeration threshold), stop tracking and use `example` instead.
 
-When values are not tracked: record the first non-null observed value as `example`.
+When values are tracked and all of them are strings, they MUST be sorted by Unicode code point. Otherwise their order is not specified, and a consumer MUST NOT depend on it.
+
+When values are not tracked, record the first non-null observed value as `example`.
 
 ## 2.3 Result
 
-For each metadata key, produce a `SchemaEntry`:
+For each metadata key, produce an entry with:
+
 - `type`: the JSON type of the first non-null observed value (`null` only if all values are null)
 - `count`: number of records containing this key
-- `values`: sorted array of unique values (if cardinality ≤ 20 and all scalar), else absent
-- `example`: first non-null observed value (if `values` is absent), else absent
+- `values`: the distinct values (if there are at most 20 and all are scalar), else absent
+- `example`: the first non-null observed value (if `values` is absent), else absent
+
+For the collection, produce `record_count` and, for each known field with a nonzero count, `fields.<field>.count`.
 
 ---
 
 # Part 3: Reference Implementation
 
-This section describes the arkiv Python reference implementation. It is informative, not normative -- other implementations may use different storage, query mechanisms, or interfaces.
+This part describes the arkiv Python reference implementation. It is informative, not normative: other implementations may use different storage, query mechanisms, or interfaces.
 
 ## 3.1 SQLite Schema
 
-The reference implementation imports archives into SQLite with three tables:
+The reference implementation imports archives into SQLite with six tables:
 
 ```sql
 CREATE TABLE records (
     id INTEGER PRIMARY KEY,
-    collection TEXT,        -- JSONL filename stem
+    collection TEXT,        -- the collection name (JSONL file stem)
     mimetype TEXT,
     uri TEXT,
     content TEXT,
-    timestamp TEXT,         -- normalized to canonical UTC (...Z) on import
+    timestamp TEXT,         -- zoned timestamps in canonical form (1.1)
     timestamp_original TEXT,-- the exact input string, when it differed (else NULL)
     metadata JSON           -- original metadata as JSON string
 );
 
 CREATE TABLE _schema (
     collection TEXT,
-    key_path TEXT,           -- metadata key name
+    key_path TEXT,           -- flattened metadata key
     type TEXT,               -- JSON type name
     count INTEGER,
     sample_values TEXT,      -- JSON array (enumerated values)
-    description TEXT,        -- from schema.yaml
-    example TEXT             -- JSON (example value)
+    description TEXT,        -- curated
+    example TEXT,            -- JSON (example value)
+    value_descriptions TEXT  -- JSON object, curated
 );
 
 CREATE TABLE _metadata (
@@ -363,39 +556,65 @@ CREATE TABLE _assets (
     content BLOB             -- the file's bytes
 );
 
+CREATE TABLE _collections (
+    collection TEXT PRIMARY KEY,
+    path TEXT,               -- archive-relative path as imported, e.g. "sub/data.jsonl"
+    description TEXT,        -- curated
+    uri TEXT,                -- curated URI template
+    fields TEXT              -- JSON object: known field -> curated description
+);
+
+CREATE TABLE _readmes (
+    dir TEXT PRIMARY KEY,    -- container directory, e.g. "conversations"
+    frontmatter TEXT,        -- YAML text (NULL with body: the container has no README)
+    body TEXT
+);
+
 CREATE INDEX idx_records_collection ON records(collection);
 CREATE INDEX idx_records_mimetype ON records(mimetype);
 CREATE INDEX idx_records_timestamp ON records(timestamp);
 ```
 
-The `_metadata` table stores README data as key-value pairs:
-- `readme_frontmatter`: YAML-serialized frontmatter dict
-- `readme_body`: markdown body text
+The `_metadata` table holds the root README and bookkeeping:
 
-The `_schema` table stores the merged schema (auto-discovered + curated). The `sample_values` column holds the enumerated `values` array; the `example` column holds the example value as JSON.
+- `readme_frontmatter`: the root README's frontmatter, as YAML text
+- `readme_body`: its markdown body
+- `source_fingerprint`: a content hash of the directory last converted into or exported from this database (used by `arkiv status`)
+- `source_signature`: a stat signature of the source files (used to tell whether an auto-created database is stale)
+- `inserts_since_convert`: records written by `write_record` since the last full export
+- `timestamp_form`: set once the `timestamp` column holds the 0.3 canonical form
 
-The `_assets` table carries the archive's binary assets (the `media/` subtree, referenced by `file://media/...` URIs) as BLOBs keyed by their archive-relative path. This is what makes the database form a complete peer of the directory form: a `db -> dir` export reconstructs `media/` byte-for-byte. Databases produced before this table existed simply have no assets to reconstruct, and export tolerates its absence.
+`_schema` stores the merged schema, live fields from the data and curated fields from `schema.yaml`. `_collections` keeps each collection's stored path and curated documentation, in import order (its rowid order is the collection order). `_readmes` keeps every container's README, so nested layouts round-trip. `_assets` carries the `media/` subtree as BLOBs, so the database form holds everything the directory form does. A database from an older arkiv lacks some of these tables or columns; writable opens add them, and read-only opens read the missing parts as absent.
 
 ### Import semantics
 
-- `import_jsonl(path, collection)`: Deletes existing records for the collection (**replace semantics**), then inserts all records from the JSONL file. Each record's `timestamp` is normalized to canonical UTC (with the original preserved in `timestamp_original` when it differs). Pre-computes schema, preserving existing descriptions.
-- `import_readme(path)`: Parses README frontmatter, imports each JSONL from `contents`, merges curated schema from sibling schema.yaml, stores README metadata, and slurps the `media/` subtree into `_assets`. Handles nested archives: if a contents entry is a directory, the method recurses into its subdirectory, imports that subdirectory's README without storing its metadata in the top-level `_metadata` table. Two contents entries that resolve to the same collection name (the bare filename stem) raise rather than silently overwriting one another.
-- `import_assets(dir)`: Stores the bytes of every file under `dir/media/` into `_assets` (replace semantics). Called by `import_readme` and by the directory and bundle conversion paths.
-- Unknown top-level fields in records are merged into the `metadata` JSON column.
+- `discover_layout(dir)` applies the collection rule of [1.2](#collections) and returns the collections, containers, and schema files. It is the one definition of what a collection is.
+- `import_layout(layout)` imports every collection of a layout in one transaction: records, `_schema` rows (live from the data, curated from `schema.yaml` by the precedence in [1.4](#containers-and-precedence)), `_collections` rows, `_readmes` rows, and the root README. A failed import changes nothing.
+- `import_directory(dir)` and `import_readme(path)` discover the layout, import it, and then store `media/` in `_assets` (`import_assets`). Symbolic links and hidden files are never stored.
+- `import_jsonl(path, collection)` replaces one collection from a bare JSONL file.
+- Each record's `timestamp` is stored in canonical form, with the input kept in `timestamp_original` when it differed. A database written by an older arkiv is migrated to the canonical form on its first writable open. A read-only open of an unmigrated database keeps its old `...Z` values, so an inclusive `--until` bound written in the new form can exclude a row exactly at the bound until the next convert or writable open.
+- Reserved and colliding collection names are imported with a warning (`ArkivWarning`), as are an unrecognized `arkiv_format` and a directory entry inside a container README.
 
 ### Export semantics
 
-- Writes one JSONL file per collection
-- Writes README.md from stored `_metadata`
-- Writes schema.yaml from `_schema` table
-- Writes each record's original timestamp (`COALESCE(timestamp_original, timestamp)`) so the directory form preserves the user's exact input, while `--since`/`--until` filter on the normalized UTC `timestamp`
-- Reconstructs binary assets: every `_assets` row is written back to `output_dir/<path>` (recreating `media/`). Asset paths are validated to stay within the output directory. Assets are written for temporal slices too, so a sliced export never leaves a referenced resource dangling
-- Roundtrip is lossless: a directory converted to a database and back produces equivalent files, including the `media/` subtree
-- Exported READMEs contain auto-generated schema summary tables wrapped in `<!-- arkiv:schema:begin -->` / `<!-- arkiv:schema:end -->` sentinel comments. On re-export, the region between sentinels is replaced; prose outside sentinels is preserved
-- Optional parameters:
-  - `nested`: If true, creates a subdirectory per collection, each with its own README.md and schema.yaml
-  - `since` / `until`: Filter records by timestamp to temporal slices; uses a two-pass approach where JSONL is written first, then schema is recomputed from the filtered output
-  - Empty collections (after filtering) are skipped and not written to output
+`Database.export()` and `write_archive()` share one member builder, so the same data gives the same bytes.
+
+- Each collection goes to its stored path, so a round trip re-creates the original layout. A collection with no stored path (one created by `write_record`) goes to the root. `nested=True` (`--nested`) forces `<name>/<name>.jsonl` with a README per collection; `nested=False` (`--flat`) forces every collection to the root.
+- Each record's timestamp is written as given (`COALESCE(timestamp_original, timestamp)`), while `--since` / `--until` filter on the canonical `timestamp`.
+- The stored README frontmatter is kept, `generator` and `datetime` included; each is stamped only when absent. `arkiv_format` and `arkiv_writer` are set. `contents` is regenerated: collection entries come from the database, and every other entry keeps its place and its keys. A container README lists the collections inside its directory.
+- An empty stored README body gets the plain-language opening paragraph of [1.3](#body). Schema tables go between the sentinels.
+- `schema.yaml` is written in the canonical shape for the root and for each container.
+- `media/` is rebuilt from `_assets`. Asset paths must be canonical paths under `media/`, so a crafted row cannot overwrite README.md or a JSONL file.
+- Writing over an existing archive directory deletes the previous collection files no longer written and prunes `media/` to the stored set, keeping every other file ([1.2](#files-other-tools-add)). Before it deletes a media file, export checks that the directory still matches the fingerprint the database stored for it, and refuses (naming the files) if the directory changed since, so a file added to `media/` by hand is never lost.
+- `since` / `until` export a temporal slice. A collection with no records in the slice is not written.
+- A `.zip`, `.tar.gz`, or `.tgz` output writes a bundle directly; missing parent directories are created.
+- A crafted database (wrongly typed columns, an unsafe asset path) gives a `ValueError`, never a traceback.
+
+### Freshness
+
+- `arkiv status DIR` compares a content fingerprint of `DIR` with the one stored at the last conversion, and reports unexported writes.
+- `arkiv query` and `arkiv mcp` on a directory (or a bare `.jsonl` file) use an auto-created database (`arkiv.db` inside the directory, `<stem>.db` beside the file) and rebuild it when the stored stat signature (paths, sizes, and modification times of the source files) no longer matches, which catches edits, deletions, and renames. A rebuild is refused while the database holds unexported writes.
+- Both checks ignore `FIXITY.sha256` and `site/` at the archive root and at the root of each container, so longecho's files never count as drift. Both still travel in bundles.
 
 ### Query safety
 
@@ -407,50 +626,50 @@ Both layers are applied. The authorizer prevents bypass via SQL comments, semico
 
 ## 3.2 MCP Server
 
-The reference implementation includes an MCP server (requires `pip install arkiv[mcp]`) that exposes tools over **stdio** transport. By default the server is read-only and exposes three tools: `get_manifest`, `get_schema`, and `sql_query`. When started with `--writable`, it additionally exposes `write_record` for append-only inserts.
+The reference implementation includes an MCP server (requires `pip install arkiv[mcp]`, Python 3.10 or newer) that exposes tools over **stdio** transport. By default the server is read-only and exposes three tools: `get_manifest`, `get_schema`, and `sql_query`. When started with `--writable`, it additionally exposes `write_record` for append-only inserts.
 
 #### `get_manifest()`
 
-Returns the archive overview: name, description (from README), collection list with record counts, descriptions, and metadata schemas.
+Returns the archive overview: name, description, and the collections with their record counts, descriptions, and metadata schemas.
 
 **Parameters:** None
 
-**Returns:** JSON object with `name`, `description` (if present), and `collections` array. Each entry in the `collections` array is an object with:
-- `file` (string): collection filename, always the flat `"<collection>.jsonl"` form (the database does not record whether a collection came from a nested layout, so the manifest does not reconstruct the `"<collection>/"` directory form)
+**Returns:** JSON object with `name`, `description` (if known), and `collections` array. `name` and `description` follow the cascade of [1.3](#name-and-description). Collections come in collection order. Each entry is an object with:
+- `file` (string): the collection's stored path, such as `"conversations.jsonl"` or `"sub/conversations.jsonl"` (`"<collection>.jsonl"` when none is stored)
 - `record_count` (integer): number of records in the collection
-- `description` (string, optional): human-readable description from README frontmatter
-- `schema` (object, optional): object with `metadata_keys` mapping
+- `description` (string, optional): the collection's description
+- `schema` (object, optional): object with a `metadata_keys` mapping
 
 #### `get_schema(collection?)`
 
 Returns the data dictionary for one or all collections.
 
 **Parameters:** `collection` (optional string)
-**Returns:** JSON object with `record_count` and `metadata_keys` mapping.
+**Returns:** JSON object with `record_count`, `description` and `uri` when curated, and a `metadata_keys` mapping whose entries carry `type`, `count`, `values`, and, when present, `example`, `description`, and `value_descriptions`.
 
 #### `sql_query(query)`
 
-Runs a read-only SQL query. Use `metadata->>'key'` or `json_extract(metadata, '$.key')` to query metadata fields.
+Runs a read-only SQL query. Use `json_extract(metadata, '$.key')` to query metadata fields; the shorter `metadata->>'key'` needs SQLite 3.38 or newer.
 
 **Parameters:** `query` (string, SELECT only)
-**Returns:** JSON object `{"rows": [...], "row_count": N, "truncated": bool}`. The result is capped (default 1000 rows) so a broad query cannot pull or exhaust memory on the entire archive in one call; when `truncated` is true a `note` field advises adding `LIMIT`/`OFFSET` to page. (The CLI `arkiv query` returns a bare array and is not capped, since it is a deliberate terminal query.)
+**Returns:** JSON object `{"rows": [...], "row_count": N, "truncated": bool}`. The result is capped (default 1000 rows) so a broad query cannot pull or exhaust memory on the entire archive in one call; when `truncated` is true a `note` field advises adding `LIMIT`/`OFFSET` to page. A statement is aborted after 10 seconds, and a text or blob cell over 100000 characters is cut (reported as `cells_truncated`). (The CLI `arkiv query` returns a bare array and is not capped, since it is a deliberate terminal query.)
 
 #### `write_record(collection, content, mimetype?, timestamp?, metadata?)`
 
-**Only available when the server was started with `--writable`.** Appends a single record to a collection. Append semantics: does not delete or modify existing records.
+**Only available when the server was started with `--writable`.** Appends a single record to a collection. Append semantics: does not delete or modify existing records. These writes are the exception of [1.2](#the-directory-and-the-database): they exist only in the database until exported.
 
 **Parameters:**
 - `collection` (string, required): target collection name
 - `content` (string, required): record content (text or JSON string)
 - `mimetype` (string, optional, default `"text/plain"`): MIME type of the content
-- `timestamp` (string, optional): ISO 8601 timestamp; defaults to current UTC
+- `timestamp` (string, optional): timestamp; defaults to the current UTC time in canonical form
 - `metadata` (string, optional): JSON string of metadata key-value pairs
 
 **Returns:** JSON object with the inserted record's `id`, `collection`, and `timestamp`.
 
 **Notes:**
 - The schema (`_schema` table) is NOT recomputed per write. It reflects the state at last conversion. To refresh the schema after writes, first export the database into its directory (`arkiv convert archive/arkiv.db archive`), then convert again, or call `Database.refresh_schema()`. `arkiv convert` refuses to rebuild a database that holds unexported writes.
-- Collection names are validated (no path separators, no leading dot, no OS-reserved names).
+- Collection names are validated by the rule of [1.2](#collection-names).
 - Use `--writable` sparingly: the read-only default is the recommended deployment mode.
 
 ### Usage pattern
@@ -462,7 +681,7 @@ LLM: get_manifest()
 LLM: get_schema("conversations")
   → Learns: metadata has role (user/assistant), conversation_id, source (chatgpt/claude)
 
-LLM: sql_query("SELECT content FROM records WHERE collection='conversations' AND metadata->>'role'='user' LIMIT 5")
+LLM: sql_query("SELECT content FROM records WHERE collection='conversations' AND json_extract(metadata, '$.role')='user' LIMIT 5")
   → Gets: actual conversation content
 ```
 
@@ -476,18 +695,19 @@ arkiv convert conversations.jsonl archive.db         # JSONL → database
 arkiv convert README.md archive.db                   # README + siblings → database
 arkiv convert ./archive/ archive.db                  # directory → database
 arkiv convert ./archive/                             # refresh: writes arkiv.db inside
-arkiv convert archive.db ./exported/                 # database → directory
+arkiv convert archive.db ./exported/                 # database → directory (stored layout)
 arkiv convert archive.db                             # database → ./exported/
-arkiv convert archive.db ./out/ --nested             # per-collection subdirectories
+arkiv convert archive.db ./out/ --nested             # one container per collection
+arkiv convert archive.db ./out/ --flat               # every collection at the root
 arkiv convert archive.db 2024/ --since 2024-01-01 --until 2024-12-31  # temporal slice
 arkiv convert archive.db bundle.zip                  # database → zipped bundle
 arkiv convert bundle.tar.gz archive.db               # bundle → database
 
-# Query and inspect (directory and JSONL inputs auto-create arkiv.db on demand,
-# and rebuild it automatically when a source file is newer than the cache)
+# Query and inspect (directory and JSONL inputs auto-create a database on
+# demand, and rebuild it when the source files change)
 arkiv query archive.db "SELECT ..."                  # SQL against database
 arkiv query ./archive/ "SELECT ..."                  # auto-creates/refreshes arkiv.db, then queries
-arkiv query conversations.jsonl "SELECT ..."         # auto-creates sibling .db, then queries
+arkiv query conversations.jsonl "SELECT ..."         # auto-creates conversations.db beside it
 arkiv schema conversations.jsonl                     # print auto-discovered schema
 arkiv info archive.db                                # collection counts and overview
 arkiv status ./archive/                              # is the directory in sync with its arkiv.db?
@@ -508,13 +728,40 @@ arkiv mcp --writable archive.db                      # enable write_record tool 
 - Input with extension `.db`, `.sqlite`, or `.sqlite3`: producing a directory (or a bundle if the output extension is `.zip`, `.tar.gz`, or `.tgz`).
 - Any other input (directory, `.jsonl`, `.md`, bundle): producing a database.
 
-The flags `--nested`, `--since`, `--until` apply only when producing a directory. Using them in the other direction produces a clear error.
+The flags `--nested`, `--flat`, `--since`, `--until` apply only when producing a directory or bundle. `--nested` and `--flat` exclude each other. Using them in the other direction produces a clear error. `query` and `mcp` refuse a bundle: unpack it, or convert it into a database, first.
+
+## 3.4 Library API
+
+The `arkiv` package is also a library for tools that produce and consume archives. The main entry points:
+
+**Producing an archive.**
+
+- `write_archive(path, collections, *, name, description, generator, readme_body=None, frontmatter=None, media=None, nested=False, datetime=None) -> ArchiveResult` writes a complete archive: README with every frontmatter key of [1.3](#frontmatter-fields), canonical `schema.yaml`, one JSONL file per collection, and `media/`.
+  - `collections` maps a collection name to a `Collection` or to a plain iterable of record mappings. Records are streamed once, so a generator is never held in memory. Each record is normalized to the five known fields, and values JSON cannot hold (`datetime`, `Decimal`, `nan`) are written as strings. A collection with no records is written as an empty file.
+  - The form follows the extension of `path`: `.zip`, `.tar.gz`, `.tgz` give a bundle, anything else a directory.
+  - `frontmatter` adds extra keys, such as `{"uri_scheme": "mail-memex"}`. They must be plain YAML data, and one that reuses a key `write_archive` sets raises `ValueError`.
+  - `media` maps a path relative to `media/` to bytes or to a file path (streamed). `RECOMMENDED_MEDIA_MIMETYPES` lists the media types arkiv's documentation recommends; arkiv checks nothing at runtime.
+  - `nested=True` puts each collection in its own container. `datetime` fixes the timestamp, so identical input gives byte-identical output.
+  - Writing over an existing archive directory is a re-export ([1.2](#files-other-tools-add)).
+  - Names, paths, media keys, and frontmatter are checked before any record is read. Every file is replaced atomically, a bundle as a whole.
+- `Collection(records, description=None, uri=None, fields={}, keys={})` carries a collection's records and its curated documentation: `fields` documents known fields, and `keys` documents metadata keys by dotted path.
+- `ArchiveResult` has `path`, `form` (`"directory"`, `"zip"`, or `"tar.gz"`), and `record_counts`.
+
+**Bundles and streaming reads.** These are transport primitives. They do not make an archive compliant on their own; `write_archive` does.
+
+- `write_bundle(path, members)` writes named members (bytes, or a file path that is streamed) as a directory, `.zip`, or `.tar.gz`, byte-reproducibly and atomically.
+- `records_to_jsonl(records)` serializes records as strict UTF-8 JSONL bytes.
+- `iter_jsonl(path, member="records.jsonl")` streams the records of one member of a directory, bundle, or bare `.jsonl` / `.jsonl.gz`, without extracting. `open_member(path, member)` opens one member as text.
+- `peek_jsonl(path, member="records.jsonl")` returns the first record, or `None` when there is none or the input cannot be read: for format detection.
+- `pack_bundle(directory, output)` and `unpack_bundle(bundle, target_dir)` convert a whole directory to and from a bundle. Unpacking enforces the bundle rules of [1.2](#bundles) and bounds entry count and total size.
+
+**Reading and querying.** `Database(path, read_only=False)` imports (`import_directory`, `import_readme`, `import_jsonl`), queries (`query`, `get_schema`, `get_readme`), and exports (`export`). `parse_jsonl`, `parse_record`, `normalize_timestamp`, `discover_schema`, `load_schema_yaml`, and `parse_readme` expose the format rules one at a time. Recoverable problems found while reading are reported as `ArkivWarning`.
 
 ---
 
 # Part 4: Ecosystem
 
-arkiv does not stand alone. It is one layer in a broader model of durable personal data, alongside [longecho](https://github.com/queelius/longecho) and a collection of source toolkits and consumer applications. This section specifies how the pieces fit together. For the full rationale behind the model, see [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md).
+arkiv does not stand alone. It is one layer in a broader model of durable personal data, alongside [longecho](https://github.com/queelius/longecho) and a collection of source toolkits and consumer applications. This part describes how the pieces fit together. For the full rationale behind the model, see [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md).
 
 ## 4.1 Two Axes of Durability
 
@@ -538,45 +785,46 @@ Layer 1: Self-description   (longecho README.md)
 Layer 0: Plain files        (text editor, file browser, human eyes)
 ```
 
-Each layer is independently functional and regenerable from the layer beneath. Losing the top layer does not compromise the ones below. Layer 0 is the substrate: if it survives, everything else can be rebuilt.
+Each layer is independently functional and regenerable from the layers beneath. Losing the top layer does not compromise the ones below. Layer 0 is the substrate: if it survives, everything else can be rebuilt.
 
-**Regenerability principle.** The directory form and the database form are isomorphic: each can regenerate the other losslessly via `arkiv convert`. Neither is a cache of the other. However, the directory form is authoritative on divergence because it is human-inspectable, git-diffable, and editable without tooling. Every layer above the directory form MUST be regenerable from it. See [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full rationale.
+**Regenerability.** The database (Layer 4) is a derived view of the directory form, rebuilt from it by `arkiv convert`. The one exception is `--writable`, whose writes live only in the database until exported ([1.2](#the-directory-and-the-database)). See [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full rationale.
 
-**Bundles are transport, not a new layer.** A `.zip` or `.tar.gz` of the directory form is a serialization for shipping, not a third representation. Packed bundles sit alongside Layer 0 as a transport wrapper. Read and write operations (`query`, `mcp`) do NOT auto-extract bundles; they reject packed inputs with a clear error message directing the user to unpack first. The explicit conversion operation (`convert`) transparently packs/unpacks because packing/unpacking is what the user asked for. This keeps the "bundles are shipping containers" principle honest: you opt into serialization when you ship, and opt out when you work.
+**Bundles are transport, not a new layer.** A `.zip` or `.tar.gz` of the directory form is a serialization for shipping, not a third representation ([1.2](#bundles)). Read and write operations (`query`, `mcp`) do not auto-extract bundles; they reject packed inputs with a clear error directing the user to unpack first. The explicit conversion operation (`convert`) packs and unpacks transparently, because that is what the user asked for. You opt into serialization when you ship, and opt out when you work.
 
 ## 4.3 Ecosystem Roles
 
-The arkiv ecosystem distributes responsibility across four role types:
+The arkiv ecosystem distributes responsibility across four role types.
 
 ### Source toolkits (producers)
 
-Source toolkits extract data from application-specific silos and write arkiv-compliant directories. Each toolkit understands the idiosyncrasies of one silo; none of them need to know about longecho directly, as long as they produce valid JSONL, a README.md, and a schema.yaml.
+Source toolkits extract data from application-specific silos and write arkiv archives. Each toolkit understands the idiosyncrasies of one silo. The way to write a compliant archive is to call `write_archive` ([3.4](#34-library-api)), which writes the README, the canonical `schema.yaml`, the JSONL files, and `media/` together. Hand-assembled archives must follow Part 1 on their own.
 
 Current producers:
 
 | Toolkit | Source | Output |
 |---------|--------|--------|
-| `memex` | Conversations (ChatGPT, Claude, etc.) | arkiv directory |
-| `mtk` | Email | arkiv directory |
-| `btk` | Bookmarks | arkiv directory |
-| `ptk` | Photos | arkiv directory |
-| `ebk` | Ebooks, reading notes | arkiv directory |
+| `llm-memex` | Conversations (ChatGPT, Claude, etc.) | arkiv directory |
+| `mail-memex` | Email | arkiv directory |
+| `bookmark-memex` | Bookmarks | arkiv directory |
+| `photo-memex` | Photos | arkiv directory |
+| `book-memex` | Ebooks, reading notes | arkiv directory |
+| `health-memex` | Health records | arkiv directory |
 | `repoindex` | Git repositories | arkiv directory |
-| `chartfold` | Health data | arkiv directory |
 
-A compliant producer SHOULD emit:
+A typical producer output:
 
 ```
 toolkit-export/
-├── README.md           # Self-describing (YAML frontmatter with generator field)
+├── README.md           # Frontmatter with the toolkit's generator and contents
 ├── schema.yaml         # Data dictionary (curatable)
-├── collection.jsonl    # Records in arkiv format
-└── collection.db       # Optional SQLite view (regenerable, convenience only)
+├── email.jsonl         # One collection per kind of record
+├── attachment.jsonl
+└── media/              # Files records refer to
 ```
 
 ### arkiv (interchange format and query layer)
 
-arkiv defines the record format, the archive directory layout, and the schema discovery algorithm. The reference implementation provides bidirectional conversion, a SQL query layer, and an MCP server. arkiv does not own the data; it provides structural access to it.
+arkiv defines the record format, the archive directory layout, and the schema discovery algorithm. The reference implementation provides bidirectional conversion, a SQL query layer, a producer library, and an MCP server. arkiv does not own the data; it provides structural access to it.
 
 ### Consumers
 
@@ -588,33 +836,32 @@ Consumers read arkiv archives and do something specific with them:
 | Analytics / visualization tools | Query the SQLite database directly |
 | Any LLM with MCP support | Query via the arkiv MCP server |
 
-A consumer SHOULD depend on the arkiv format, not on the arkiv Python library. The format is the stable contract.
+A consumer is best served by depending on the format, not on the arkiv Python library. The format is the stable contract.
 
 ### longecho (compliance and navigation)
 
-longecho treats the archive directory as its unit of work. It does not parse records or understand the schema. Its responsibilities:
+longecho treats the archive directory as its unit of work. It does not parse records. Its responsibilities:
 
-1. **Validation.** `longecho check` verifies that a directory is self-describing (has a README) and composed of durable formats. An arkiv archive with a README passes this check automatically.
+1. **Validation.** `longecho check` verifies that a directory is self-describing (has a README) and composed of durable formats.
 2. **Discovery.** `longecho query` walks a directory tree and finds all compliant sources. This lets a user navigate a whole collection of archives without centralized indexing.
-3. **Static site generation.** `longecho build` generates a single-file HTML app (`site/index.html`) that presents the archive's structure and content for browser-based reading. This is a secondary degradation layer: if the arkiv Python library is unavailable but a browser is, the generated site still works.
+3. **Static site generation.** `longecho build` generates a site (`site/index.html`) that presents the archive's structure and content for browser-based reading. This is a secondary degradation layer: if the arkiv Python library is unavailable but a browser is, the generated site still works.
 
-longecho does not require arkiv, and arkiv does not require longecho. Their composition is structural: both read and write the same directory form.
+longecho may display `schema.yaml` loosely. It never requires or validates it.
 
 ## 4.4 Relationship to longecho
 
-An arkiv archive is longecho-compliant by construction:
+arkiv and longecho share a written contract, kept in two places that change together: this section and longecho's `docs/ideas/arkiv-boundary.md`.
 
-- The exported `README.md` satisfies longecho's self-description requirement.
-- `schema.yaml`, the `*.jsonl` files, and the optional SQLite database are all in longecho's durable formats list (`.yaml`, `.jsonl`, `.db`).
-- The rendered schema tables in the README body are plain markdown, readable without any tooling.
-- Nested export (`--nested`) produces a fractal structure that longecho's recursive discovery handles natively.
+1. **The unit of work is a directory.** A bundle counts as a durable file, but longecho never reads inside it, so a bundle on its own is not a source. Writers that want longecho to see an archive write the directory form, or put the bundle in a directory with a README ([1.2](#bundles)).
+2. **README frontmatter keys.** `name`, `description`, `datetime`, `generator`, `contents` are shared. arkiv adds `arkiv_format`, `arkiv_writer`, and `uri_scheme`. All are optional, and unknown keys are preserved. arkiv keeps the producer's `generator`. Name cascade: frontmatter `name`, then the first level-one heading, then the directory name. Description cascade: frontmatter `description`, then the first paragraph. A source's identity always comes from its own README, never a parent's ([1.3](#13-readmemd-archive-identity)).
+3. **`contents` means different things to each tool, by design.** File entries: arkiv uses `.jsonl` entries as its import list and order ([1.2](#collections)); longecho treats file entries as information for readers. Directory entries: arkiv imports them as containers, one level deep; longecho uses them to curate and order sub-sources in `build`. Neither tool reinterprets the other's meaning.
+4. **The `site/` generator convention.** Any tool that writes a viewer into `site/` also writes `site/README.md` with `generator: <tool> <version>`. longecho's `build` overwrites a non-empty `site/` only when that stamp starts with `longecho build`. `site` is a reserved collection name in arkiv.
+5. **`schema.yaml` is optional and read loosely by longecho.** longecho may display it. It is never required for compliance, never validated, and a shape longecho does not recognize is ignored. Its shape is normative in arkiv ([1.4](#14-schemayaml-data-dictionary)).
+6. **Durable formats.** longecho's list is the definition (`longecho formats`, https://queelius.github.io/longecho/spec/). arkiv does not copy it. arkiv's tests check that every mimetype in `RECOMMENDED_MEDIA_MIMETYPES` passes `longecho.formats.is_durable_mimetype`. Writers keep `media/` at most two levels deep, since longecho does not inspect deeper directories that lack a README ([1.2](#media)).
+7. **Dependency direction.** Neither project requires the other at runtime. arkiv's tests depend on longecho: they assert that `Database.export()` and `write_archive`, flat and nested, produce directories where `longecho.check_compliance(path).compliant` holds and `.warnings` is empty.
+8. **Files longecho may add to an archive.** `FIXITY.sha256` at an archive root and `site/`. arkiv does not treat them as collections, does not delete them when re-exporting into the same directory, and leaves them out of its freshness checks ([1.2](#files-other-tools-add)).
 
-The relationship is composition without coupling:
-
-- arkiv does not depend on the longecho library or CLI.
-- longecho does not depend on the arkiv library or CLI.
-- Each project would continue to function if the other disappeared.
-- Their output interoperates because both treat the archive directory as the canonical form.
+The relationship is composition without coupling. arkiv does not depend on the longecho library or CLI, and longecho does not depend on arkiv. Each project would continue to function if the other disappeared. Their output interoperates because both treat the archive directory as the canonical form.
 
 ## 4.5 Privacy and Encryption
 
@@ -663,9 +910,13 @@ The choice depends on who you are protecting the archive from and how it will be
 The schema.yaml is a data dictionary -- it describes what has been observed, augmented with human-authored descriptions. It does not validate, enforce types, or reject records. This is deliberate:
 
 - Personal data is messy; rigid schemas reject valid data
-- The two-tier merge (auto + curated) keeps the dictionary fresh without losing human curation
+- The two-tier merge (live from the data, curated from people) keeps the dictionary fresh without losing human curation
 - LLMs need to know what fields exist and what they mean, not enforce constraints
 - JSON Schema-level complexity would be overkill for the use case
+
+### Why are `values` live?
+
+A data dictionary describes the data; it should not contradict it. When curated `values` could override discovered ones (0.2), an exported list was indistinguishable from curation and froze after one round trip. Curators now document values with `value_descriptions`, which may also name values the data does not have yet.
 
 ### Why README as identity?
 
@@ -678,3 +929,4 @@ A README.md with YAML frontmatter is simultaneously human-readable documentation
 - **FTS5 full-text search** -- Pre-built during import for faster text search
 - **Vector embeddings** -- Optional embedding column for semantic search
 - **Watch mode** -- Monitor JSONL files for changes, auto-update SQLite
+- **Redaction** -- An `arkiv redact` command that removes records and media and keeps the removal across round trips

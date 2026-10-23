@@ -5,6 +5,189 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-10-23
+
+The producer contract (`docs/specs/2026-10-22-arkiv-0.5.0-producer-contract-design.md`).
+One function, `write_archive`, writes a complete archive that passes
+`longecho check` with no warnings, so the `*-memex` exporters can stop
+assembling README and `schema.yaml` by hand. `schema.yaml` has one
+normative shape, round trips keep the producer's identity and layout, and
+SPEC.md is now a format contract. The on-disk format is `arkiv_format:
+"0.3"`; every 0.2 archive still imports.
+
+### Format 0.3
+
+- SPEC.md declares RFC 2119 language: Parts 1-2 are normative, Parts 3-4
+  informative. The rules that lived in Part 4 moved into Part 1 (D1).
+- The directory is the archive and the database a derived, regenerable
+  view; `--writable` is the one named exception (D6).
+- One rule for what a collection is (SPEC 1.2; D2, L6): a `contents` key
+  is authoritative (`.jsonl` entries are collections in listed order,
+  directory entries are containers, `contents: []` means none); without
+  one, every root `*.jsonl` is a collection in name order. Containers nest
+  one level. Other entries (`notes.pdf`) are information for readers,
+  never imported, always kept.
+- Collection names (D8): `media` and `site` are reserved, and names that
+  differ only by case or Unicode normalization collide. Writers refuse
+  both; readers import them with a warning.
+- The canonical `schema.yaml` shape (SPEC 1.4; D3): only collections at
+  the top level, with `description`, `uri`, `record_count`, `fields`, and
+  `metadata_keys`; keys gain `value_descriptions`. Live fields come from
+  the data on every write; curated fields persist. A top-level entry that
+  is not a collection is skipped with a warning.
+- Zoned timestamps have a grammar (RFC 3339, plus a space for `T`, 1 to 9
+  fraction digits, lowercase `z`) and a canonical form,
+  `YYYY-MM-DDTHH:MM:SS.ffffffZ` (SPEC 1.1; D4, L5).
+- New frontmatter keys: `arkiv_writer` (the arkiv that last wrote the
+  files) and `uri_scheme`.
+- Re-export into an existing directory: stale collection files are
+  deleted and `media/` is pruned to the new set; `site/`,
+  `FIXITY.sha256`, listed and unlisted user files survive.
+- `media/` guidance points at longecho's durable list instead of copying
+  it, and recommends at most two levels (`media/<kind>/<file>`).
+- SPEC 4.4 states the arkiv/longecho contract, items 1 to 8.
+
+### Added
+
+- `write_archive(path, collections, *, name, description, generator,
+  readme_body, frontmatter, media, nested, datetime)`, with `Collection`
+  and `ArchiveResult`: the one producer function. Records are streamed
+  once (a generator is never materialized) and normalized to the five
+  known fields; values JSON cannot hold are written as strings. Directory
+  or bundle by extension. `datetime=` gives byte-identical output.
+  Frontmatter extras are serialized with `yaml.safe_dump`, so they must be
+  YAML-native (strings, numbers, booleans, lists, mappings); anything else
+  is a `ValueError` before anything is written.
+- `arkiv convert db dir --flat` forces every collection to the root;
+  `--nested` and `--flat` are mutually exclusive.
+- The database keeps the layout and curation losslessly: new tables
+  `_collections` (stored path, description, `uri`, field docs) and
+  `_readmes` (every container README), and `_schema.value_descriptions`.
+  Older databases are migrated on a writable open and read as before when
+  opened read-only.
+- `ArkivWarning` for recoverable problems found while reading.
+- `RECOMMENDED_MEDIA_MIMETYPES` (`arkiv.archive`): the media types the
+  docs recommend, checked against longecho in the tests.
+- Generated README bodies open with a plain-language paragraph: what the
+  archive is, who wrote it, and that the `.jsonl` files open in any text
+  editor.
+- `get_schema` returns a collection's `description` and `uri`, and keys'
+  `value_descriptions`; `get_manifest` lists each collection's stored
+  path and uses the name and description cascade of SPEC 1.3.
+- longecho (>= 0.6.0, Python 3.9+) as a test-only dev dependency;
+  compliance tests for every writer, flat and nested, and one fixture per
+  memex exporter shape.
+- CI: the suite on Python 3.8, 3.10, and 3.12, and `black --check` on
+  changed files in pull requests.
+
+### Changed
+
+- Curated `values` no longer override discovered ones: `values` is live,
+  and `value_descriptions` is the curated layer. A 0.2 `values` list is
+  read as `value_descriptions` keys with no text, so it is not lost, and
+  dropped on export.
+- Export follows each collection's stored path by default, so a round
+  trip re-creates the original nesting. `--nested` forces the
+  per-collection layout; `--flat` forces the root.
+- `generator` is kept as the producer wrote it; arkiv stamps it only when
+  absent and records itself in `arkiv_writer`. A stored `datetime` is
+  kept too.
+- Container READMEs (frontmatter, description, body) round-trip.
+  A container README with several collections gets one schema table per
+  collection, under `## Metadata Keys: <name>`. `record_count` is no
+  longer written into container frontmatter (it is in `schema.yaml`).
+- A collection's description comes from the most specific source:
+  container `schema.yaml`, root `schema.yaml`, container README
+  `contents`, root README `contents`. Export writes it to both
+  `schema.yaml` and `contents`.
+- The stored timestamp of a zoned input always has six fraction digits
+  (`2024-01-01T00:00:00.000000Z`, was `2024-01-01T00:00:00Z`). The
+  directory form is unchanged: exports write the original string.
+- The accepted zoned grammar is narrowed to RFC 3339 with the three
+  relaxations above, parsed the same way on every Python. Inputs such as
+  `2024-01-01T00:00Z` (no seconds) or a `+0500` offset are now stored as
+  given (naive), not normalized.
+- `--since` / `--until` bounds are normalized the same way as stored
+  timestamps.
+- Auto-db freshness uses a stat signature of the source files (paths,
+  sizes, modification times) instead of "any file newer than the db", so
+  deletions, renames, and older-mtime replacements trigger a rebuild, and
+  a bare `.jsonl` input is checked too.
+- `status` and the auto-db ignore `FIXITY.sha256` and `site/`, at the
+  root and at each container's root. Both still travel in bundles.
+- Bundle output (`arkiv convert db out/x.zip`) now creates missing parent
+  directories, as a directory output does. A database output still
+  requires its directory to exist.
+- `Database.export()` writes through the same member builder as
+  `write_archive`, and a bundle directly, with no temporary directory.
+  `write_bundle` streams `Path` members.
+- `Database.get_readme()` returns `None` for a database whose `_metadata`
+  holds only bookkeeping keys (no README stored).
+- One relative-path validator (`safe_relpath`) replaces three; one
+  collection-name rule; one collection rule (`discover_layout`); one
+  schema discovery (`SchemaAccumulator`).
+- README.md and docs/PHILOSOPHY.md: a library example built on
+  `write_archive`, `arkiv[mcp]` needs Python 3.10, `*-memex` names, and
+  no copied durable-format list.
+
+### Fixed
+
+- The 0.4.1 known issues are resolved. Enumerated `values` no longer
+  freeze after one round trip (they are live). A crafted database (a
+  non-list `contents` or non-string `contents[].path` in its stored
+  README, a BLOB `readme_body` or record `content`) gives a clean
+  `ValueError` on export, not a traceback.
+- L5: fractional-second timestamps no longer sort before whole-second
+  ones, and `--since` keeps them.
+- L6: a README without `contents` imports its root JSONL files instead of
+  0 records.
+- L7: a round trip no longer overwrites the producer's `generator` or
+  drops container READMEs.
+- C2: the auto-db is rebuilt after a source file is deleted, renamed, or
+  replaced by an older one.
+- C3: adding `FIXITY.sha256` or touching `site/` no longer reports drift
+  or forces a rebuild.
+- C4: a collection named `site` can no longer overwrite a viewer's
+  `site/README.md`, and one named `media` is no longer imported as assets.
+- C8: a container's `schema.yaml` wins over the root's, and an empty
+  curated description no longer wipes a real one.
+- C9: re-export into an existing directory removes the JSONL files of
+  collections that no longer exist.
+- C10: the same collection listed twice in `contents` is an error, not
+  counted twice.
+- D7: a collection at `sub/data.jsonl` keeps its path and description
+  through a round trip.
+- An import that fails part way leaves the database exactly as it was
+  (one transaction).
+
+### Migration notes
+
+- **Values are live.** A `schema.yaml` `values` list now always matches
+  the data. To document values, use `value_descriptions` (it may also
+  name values the data does not have yet).
+- **Export follows stored paths.** `arkiv convert x.db out/` re-creates
+  the imported layout; it used to flatten everything. Pass `--flat` for
+  the old behavior.
+- **`generator` is kept.** Tools that read `generator` to find the arkiv
+  version should read `arkiv_writer`.
+- **Timestamps gain six fraction digits** in the database `timestamp`
+  column. Queries that compare against literal `...Z` strings should use
+  the canonical form. A database written by 0.4 is migrated on its first
+  writable open (or the next convert). A read-only open of an unmigrated
+  database keeps the old values, so an inclusive `--until` bound written
+  in the new form can exclude a row exactly at the bound until then.
+- **The first `query` / `mcp` after upgrading rebuilds the auto-db once**
+  (a 0.4.1 auto-db has no stat signature). If that database holds
+  unexported `--writable` writes, the rebuild is refused with the export
+  command; export first.
+- **`status` may report drift once** on a directory holding
+  `FIXITY.sha256` or `site/`, against a fingerprint stored by 0.4.1.
+  Convert again to record a new one.
+- **Writers refuse `media`, `site`, and case-colliding collection
+  names.** Such a 0.2 archive still imports (with a warning) but exports
+  only after the collection is renamed.
+- **The 0.4.1 known issues are resolved** (see Fixed).
+
 ## [0.4.1] - 2026-10-21
 
 A hardening release from the 2026-10-21 full review
