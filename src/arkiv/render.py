@@ -3,7 +3,7 @@
 import re
 from typing import Dict, List, Mapping, Optional
 
-from .schema import CollectionSchema, SchemaEntry
+from .schema import CollectionSchema, SchemaEntry, value_key
 
 BEGIN_SENTINEL = "<!-- arkiv:schema:begin -->"
 END_SENTINEL = "<!-- arkiv:schema:end -->"
@@ -15,11 +15,14 @@ def _format_values(entry: SchemaEntry) -> str:
     Low-cardinality (values list): comma-joined values.
     High-cardinality (example only): *e.g., "example"*.
     Neither: empty string.
+
+    Each value is named by ``schema.value_key`` (``true``, ``1``, ``null``),
+    so the README table and ``schema.yaml`` agree.
     """
     if entry.values is not None:
-        return ", ".join(str(v) for v in entry.values)
+        return ", ".join(value_key(v) for v in entry.values)
     if entry.example is not None:
-        return f'*e.g., "{entry.example}"*'
+        return f'*e.g., "{value_key(entry.example)}"*'
     return ""
 
 

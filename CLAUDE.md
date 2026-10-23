@@ -136,7 +136,7 @@ Errors meant for the user must be `ValueError` or `FileNotFoundError`: `main()` 
 
 ### Schema Rendering (`render.py`)
 
-`render_schema_summary()` and `render_schema_details()` produce markdown tables from `CollectionSchema`. `inject_schema_block()` handles sentinel-based injection into README bodies (`<!-- arkiv:schema:begin/end -->`): on re-export only the region between sentinels is replaced, and prose outside is preserved. Used by `build_members()`.
+`render_schema_summary()` and `render_schema_details()` produce markdown tables from `CollectionSchema`, naming each value and example by `schema.value_key()` (`true`, `1`, `null`), as `schema.yaml` does (F11). `inject_schema_block()` handles sentinel-based injection into README bodies (`<!-- arkiv:schema:begin/end -->`): on re-export only the region between sentinels is replaced, and prose outside is preserved. Used by `build_members()`.
 
 ### Temporal Filtering (`timefilter.py`)
 

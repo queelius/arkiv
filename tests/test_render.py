@@ -295,3 +295,21 @@ class TestRenderSchemaDetails:
         # Re-injecting replaces the whole block.
         body = inject_schema_block("Prose.\n", block)
         assert inject_schema_block(body, block) == body
+
+
+class TestValueNames:
+    """Final review F11: README tables name values as schema.yaml does
+    (``schema.value_key``), not as Python prints them."""
+
+    def test_values_use_json_text(self):
+        schema = CollectionSchema(
+            metadata_keys={
+                "k": SchemaEntry(
+                    type="mixed", count=4, values=[False, True, 1, None, "x"]
+                ),
+                "e": SchemaEntry(type="boolean", count=99, example=True),
+            }
+        )
+        result = render_schema_detail(schema)
+        assert "| k | mixed | 4 | false, true, 1, null, x |" in result
+        assert '*e.g., "true"*' in result
