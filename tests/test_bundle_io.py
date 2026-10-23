@@ -901,6 +901,17 @@ class TestWriteBundleNames:
             write_bundle(tmp_path / name, dict.fromkeys(pair, b"1"))
         assert not (tmp_path / name).exists()
 
+    @pytest.mark.parametrize("name", ["out", "out.zip", "out.tar.gz"])
+    @pytest.mark.parametrize(
+        "pair", [("media/a", "media/a/b"), ("media/A", "media/a/b/c")]
+    )
+    def test_member_that_is_another_members_directory(self, tmp_path, name, pair):
+        # A directory form cannot hold both, and a bundle holding both would
+        # not unpack, so every writer refuses before writing anything.
+        with pytest.raises(ValueError, match="cannot write"):
+            write_bundle(tmp_path / name, dict.fromkeys(pair, b"1"))
+        assert not (tmp_path / name).exists()
+
     def test_names_with_nul_are_refused(self, tmp_path):
         # zipfile truncates a name at NUL: both would be written as "a".
         with pytest.raises(ValueError, match="invalid bundle member name"):

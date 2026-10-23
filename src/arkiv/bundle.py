@@ -503,7 +503,9 @@ def _member_source(data: Member) -> Iterator[Tuple[IO[bytes], int]]:
 def _normalized_members(members: Mapping[str, Member]) -> Dict[str, Member]:
     """*members* keyed by normalized name, after the checks every writer
     applies: names unpack would refuse, names that collide after
-    normalization (:func:`_collision_key`), and content that is neither
+    normalization (:func:`_collision_key`), a name that is also another
+    member's directory (``a`` beside ``a/b``: no directory form holds both,
+    and a bundle that did would not unpack), and content that is neither
     bytes nor a :class:`~pathlib.Path`."""
     unique: Dict[str, Member] = {}
     seen: Set[str] = set()
@@ -517,6 +519,18 @@ def _normalized_members(members: Mapping[str, Member]) -> Dict[str, Member]:
             )
         seen.add(_collision_key(key))
         unique[key] = data
+    dirs: Dict[str, str] = {}
+    for key in unique:
+        parts = PurePosixPath(key).parts
+        for i in range(1, len(parts)):
+            dirs.setdefault(_collision_key("/".join(parts[:i])), key)
+    for key in unique:
+        holder = dirs.get(_collision_key(key))
+        if holder is not None:
+            raise ValueError(
+                f"cannot write {key!r} and {holder!r}: the first would have to "
+                "be a directory holding the second"
+            )
     return unique
 
 
