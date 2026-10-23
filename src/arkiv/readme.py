@@ -71,7 +71,7 @@ def render_readme(readme: Readme) -> str:
     if readme.frontmatter:
         parts.append("---")
         parts.append(
-            yaml.dump(
+            yaml.safe_dump(
                 readme.frontmatter,
                 default_flow_style=False,
                 allow_unicode=True,

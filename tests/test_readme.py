@@ -208,3 +208,29 @@ class TestRenderReadme:
         fm, body = split_frontmatter(render_readme(r))
         assert "name: T" in fm
         assert body == "Body text\n"
+
+
+def test_render_readme_uses_safe_dump_and_matches_old_bytes():
+    """The switch from yaml.dump to yaml.safe_dump changes no byte for plain
+    data, and arkiv can no longer write a tag its own safe_load rejects."""
+    import yaml
+    from pathlib import Path
+
+    from arkiv.database import _dump_frontmatter
+    from arkiv.readme import Readme, render_readme
+
+    fm = {
+        "name": "Ünï",
+        "tags": ["a", "b"],
+        "meta": {"n": 1, "ok": True},
+        "contents": [{"path": "x.jsonl", "description": "d"}],
+    }
+    old = yaml.dump(
+        fm, default_flow_style=False, allow_unicode=True, sort_keys=False
+    )
+    assert render_readme(Readme(fm, "body")) == f"---\n{old.rstrip()}\n---\n\nbody\n"
+    assert _dump_frontmatter(fm) == old
+    with pytest.raises(yaml.YAMLError):
+        render_readme(Readme({"p": Path("x")}, ""))
+    with pytest.raises(yaml.YAMLError):
+        _dump_frontmatter({"p": Path("x")})

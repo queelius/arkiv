@@ -24,6 +24,8 @@ from typing import (
     Union,
 )
 
+import yaml
+
 from . import __version__
 from .bundle import (
     _MEDIA_TOP,
@@ -719,6 +721,25 @@ def _member_dirs(names: Iterable[str]) -> Set[str]:
     return dirs
 
 
+def previous_layout(target: Path) -> Optional[ArchiveLayout]:
+    """The layout of the arkiv archive already at ``target``, or None when it
+    has no ``README.md`` (decision 7: there is nothing to prune). An existing
+    README that cannot be read raises ``ValueError``: pruning blind could
+    leave a stale collection behind."""
+    target = Path(target)
+    if not (target / "README.md").is_file():
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return discover_layout(target)
+    except ValueError as e:
+        raise ValueError(
+            f"the existing archive at {target} cannot be read to re-export "
+            f"over it: {e}"
+        ) from e
+
+
 def stale_paths(target: Path, members: Mapping[str, Member]) -> StalePaths:
     """What writing ``members`` over ``target`` leaves stale.
 
@@ -729,20 +750,12 @@ def stale_paths(target: Path, members: Mapping[str, Member]) -> StalePaths:
     previous container directories that hold no member. Every other file
     (a listed ``notes.pdf``, ``FIXITY.sha256``, ``site/``) is user data and
     never stale. An existing README that cannot be read raises
-    ``ValueError``: pruning blind could leave a stale collection behind.
+    ``ValueError`` (see :func:`previous_layout`).
     """
     target = Path(target)
-    if not (target / "README.md").is_file():
+    layout = previous_layout(target)
+    if layout is None:
         return StalePaths(files=[], containers=[])
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            layout = discover_layout(target)
-    except ValueError as e:
-        raise ValueError(
-            f"the existing archive at {target} cannot be read to re-export "
-            f"over it: {e}"
-        ) from e
     # Compared under ``_collision_key``: on a case- or normalization-
     # insensitive filesystem (APFS, NTFS) ``Books.jsonl`` *is* the
     # ``books.jsonl`` just written, and deleting it would delete the new file.
@@ -896,6 +909,19 @@ def plain_paragraph(name: str, generator: str) -> str:
     )
 
 
+def _check_yaml_extra(key: object, value: object) -> None:
+    """A frontmatter extra must be a string key with a plain YAML value, or
+    the README would not read back (``parse_readme`` uses ``safe_load``)."""
+    if not isinstance(key, str):
+        raise ValueError(f"frontmatter key {key!r} must be a string")
+    try:
+        yaml.safe_dump({key: value})
+    except yaml.YAMLError:
+        raise ValueError(
+            f"frontmatter {key!r}: {type(value).__name__} is not plain YAML data"
+        ) from None
+
+
 def _utc_stamp() -> str:
     return _datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1031,6 +1057,8 @@ def write_archive(
             f"frontmatter keys {clash} are set by write_archive; "
             "pass them as arguments or leave them out"
         )
+    for key, value in extras.items():
+        _check_yaml_extra(key, value)
     if fmt == "dir" and target.exists() and not target.is_dir():
         raise ValueError(f"write_archive: not a directory: {target!s}")
     body = plain_paragraph(name, generator)
@@ -1058,6 +1086,8 @@ def write_archive(
         media=_media_members(media or {}),
     )
 
+    if fmt == "dir":
+        previous_layout(target)  # unreadable README: fail before any record is read
     holder = target if fmt == "dir" else target.parent
     created = _missing_ancestors(holder)
     try:

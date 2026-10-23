@@ -443,3 +443,42 @@ def test_recommended_media_mimetypes_tuple():
 def test_public_exports():
     for name in ("write_archive", "Collection", "ArchiveResult", "ArkivWarning"):
         assert name in arkiv.__all__ and hasattr(arkiv, name)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"p": Path("/tmp/x")}, {"o": object()}, {1: "x"}, {"nested": {"p": Path("x")}}],
+)
+def test_unserializable_frontmatter_extra_raises(tmp_path, extra):
+    out = tmp_path / "arc"
+    with pytest.raises(ValueError, match=str(next(iter(extra)))):
+        write(out, frontmatter=extra)
+    assert not out.exists()
+
+
+def test_frontmatter_extra_rich_values_round_trip(tmp_path):
+    out = tmp_path / "arc"
+    extras = {"tags": ["a", "b"], "meta": {"n": 1, "ok": True}, "when": "2026-01-01"}
+    write(out, frontmatter=extras)
+    fm, _ = readme(out)
+    assert {k: fm[k] for k in extras} == extras
+    from arkiv.readme import parse_readme
+
+    assert parse_readme(out / "README.md").frontmatter == fm
+
+
+def test_broken_existing_readme_raises_before_any_record(tmp_path):
+    out = tmp_path / "arc"
+    out.mkdir()
+    (out / "README.md").write_text("---\ncontents: [unclosed\n---\n")
+    pulled = []
+
+    def gen():
+        for i in range(3):
+            pulled.append(i)
+            yield {"content": str(i)}
+
+    with pytest.raises(ValueError, match="cannot be read"):
+        write(out, {"c": gen()})
+    assert pulled == []
+    assert sorted(p.name for p in out.iterdir()) == ["README.md"]

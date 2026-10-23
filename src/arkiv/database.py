@@ -144,7 +144,7 @@ class CollectionRow:
 
 def _dump_frontmatter(frontmatter: Dict[str, Any]) -> str:
     """README frontmatter as stored YAML text (``_metadata`` and ``_readmes``)."""
-    text: str = yaml.dump(
+    text: str = yaml.safe_dump(
         frontmatter,
         default_flow_style=False,
         allow_unicode=True,
