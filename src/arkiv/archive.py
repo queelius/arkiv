@@ -13,6 +13,7 @@ from datetime import timezone
 from pathlib import Path, PurePosixPath
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterable,
     Iterator,
@@ -433,6 +434,24 @@ def _check_container_dir(raw: object) -> PurePosixPath:
     return rel
 
 
+def _check_contents_template(contents: object, where: str) -> None:
+    """A ``contents`` template is a list (or None) whose entries' ``path``,
+    where present, is a string; anything else would be written back as a
+    README the next import refuses."""
+    if contents is None:
+        return
+    if not isinstance(contents, list):
+        raise ValueError(
+            f"{where} contents must be a list, not {type(contents).__name__}"
+        )
+    for item in contents:
+        if isinstance(item, dict) and "path" in item:
+            if not isinstance(item["path"], str):
+                raise ValueError(
+                    f"{where} contents entry has a non-string path: {item['path']!r}"
+                )
+
+
 def _check_media_key(raw: object) -> None:
     try:
         rel = safe_relpath(raw)
@@ -628,6 +647,12 @@ def build_members(spec: ArchiveSpec, stage_dir: Path) -> BuiltArchive:
         placement[c.name] = container
     for key in spec.media:
         _check_media_key(key)
+    _check_contents_template(spec.contents, "README")
+    for directory, template in spec.containers.items():
+        if template is not None:
+            _check_contents_template(
+                template.frontmatter.get("contents"), f"{directory}/README.md"
+            )
     written = [d for d, readme in spec.containers.items() if readme is not None]
     planned: Dict[str, Member] = {c.path: b"" for c in collections}
     for prefix in ["", *(f"{d}/" for d in written)]:
@@ -805,6 +830,18 @@ def _remove_empty_dirs(target: Path, parts: Iterable[str]) -> None:
             return
 
 
+def _check_media_members(target: Path, members: Mapping[str, Member]) -> None:
+    """Refuse a ``media/`` member that would land outside ``target/media``
+    (through a symlink inside it, or a symlinked ``media/`` itself), where it
+    could overwrite ``README.md`` or a collection file."""
+    media = target / _MEDIA_TOP
+    for name in members:
+        if PurePosixPath(_member_key(name)).parts[0] != _MEDIA_TOP:
+            continue
+        if media.is_symlink() or not _within(target / name, media):
+            raise ValueError(f"unsafe asset path (escapes {_MEDIA_TOP}/): {name!r}")
+
+
 def write_directory(
     target: Path, members: Mapping[str, Member], stale: StalePaths
 ) -> None:
@@ -816,8 +853,8 @@ def write_directory(
     and ``schema.yaml`` only if nothing else is left in it (decision 8),
     since otherwise they may describe user files. Nothing outside
     ``target`` is touched and no symlink is followed; a stale path that is
-    not a safe relative path raises ``ValueError`` before anything is
-    written.
+    not a safe relative path, or a ``media/`` member that resolves outside
+    ``target/media``, raises ``ValueError`` before anything is written.
     """
     target = Path(target)
     for rel in [*stale.files, *stale.containers]:
@@ -825,6 +862,7 @@ def write_directory(
             safe_relpath(rel)
         except ValueError:
             raise ValueError(f"unsafe stale path: {rel!r}") from None
+    _check_media_members(target, members)
     write_bundle(target, members)
     for rel in stale.files:
         path = _plain_path(target, rel)
@@ -993,6 +1031,58 @@ def _missing_ancestors(path: Path) -> List[Path]:
     return missing[::-1]
 
 
+def write_spec(
+    path: PathLike,
+    spec: ArchiveSpec,
+    *,
+    before_write: Optional[Callable[[StalePaths], None]] = None,
+) -> Tuple[BuiltArchive, str]:
+    """Write ``spec`` at ``path``: the one write pipeline, shared by
+    :func:`write_archive` and ``Database.export``.
+
+    The form follows the extension (``.zip``, ``.tar.gz``, ``.tgz`` give a
+    bundle, anything else a directory). Members are built by
+    :func:`build_members` into a ``.arkiv-stage-*`` directory (inside the
+    target directory, or beside the bundle; decision 9), then written with
+    :func:`write_directory` or :func:`write_bundle`. In the directory form a
+    previous archive is pruned (:func:`stale_paths`), and ``before_write``,
+    if given, is called with what will be pruned before anything is
+    written; it may raise to stop the write. A bundle is not pruned and
+    ``before_write`` is not called. The stage directory never survives, nor
+    does a directory this call created when it fails. Returns the built
+    archive and the form, ``"directory"``, ``"zip"`` or ``"tar.gz"``.
+    """
+    target = Path(path)
+    fmt = bundle_format(target)
+    if fmt not in ("dir", "zip", "tar.gz"):
+        raise ValueError(f"cannot write {fmt!r} output: {target!s}")
+    if fmt == "dir":
+        if target.exists() and not target.is_dir():
+            raise ValueError(f"not a directory: {target!s}")
+        previous_layout(target)  # unreadable README: fail before any record is read
+    holder = target if fmt == "dir" else target.parent
+    created = _missing_ancestors(holder)
+    try:
+        holder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=holder, prefix=_STAGE_PREFIX) as stage:
+            built = build_members(spec, Path(stage))
+            if fmt == "dir":
+                stale = stale_paths(target, built.members)
+                if before_write is not None:
+                    before_write(stale)
+                write_directory(target, built.members, stale)
+            else:
+                write_bundle(target, built.members)
+    except BaseException:
+        for directory in reversed(created):
+            try:
+                directory.rmdir()
+            except OSError:  # not empty, or already gone
+                break
+        raise
+    return built, "directory" if fmt == "dir" else fmt
+
+
 def write_archive(
     path: PathLike,
     collections: Mapping[str, Union[Collection, Iterable[Mapping[str, Any]]]],
@@ -1047,9 +1137,6 @@ def write_archive(
     leaves no stage directory and no directory this call created.
     """
     target = Path(path)
-    fmt = bundle_format(target)
-    if fmt not in ("dir", "zip", "tar.gz"):
-        raise ValueError(f"write_archive: cannot write {fmt!r} output: {target!s}")
     extras = dict(frontmatter or {})
     clash = [k for k in extras if k in _OWN_FRONTMATTER]
     if clash:
@@ -1059,8 +1146,6 @@ def write_archive(
         )
     for key, value in extras.items():
         _check_yaml_extra(key, value)
-    if fmt == "dir" and target.exists() and not target.is_dir():
-        raise ValueError(f"write_archive: not a directory: {target!s}")
     body = plain_paragraph(name, generator)
     if readme_body:
         body += "\n\n" + readme_body
@@ -1085,30 +1170,5 @@ def write_archive(
         ),
         media=_media_members(media or {}),
     )
-
-    if fmt == "dir":
-        previous_layout(target)  # unreadable README: fail before any record is read
-    holder = target if fmt == "dir" else target.parent
-    created = _missing_ancestors(holder)
-    try:
-        holder.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=holder, prefix=_STAGE_PREFIX) as stage:
-            built = build_members(spec, Path(stage))
-            if fmt == "dir":
-                write_directory(
-                    target, built.members, stale_paths(target, built.members)
-                )
-            else:
-                write_bundle(target, built.members)
-    except BaseException:
-        for directory in reversed(created):
-            try:
-                directory.rmdir()
-            except OSError:  # not empty, or already gone
-                break
-        raise
-    return ArchiveResult(
-        path=target,
-        form="directory" if fmt == "dir" else fmt,
-        record_counts=built.record_counts,
-    )
+    built, form = write_spec(target, spec)
+    return ArchiveResult(path=target, form=form, record_counts=built.record_counts)

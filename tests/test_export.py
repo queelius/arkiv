@@ -18,7 +18,11 @@ class TestExportReadmeStamps:
         db.export(out)
         db.close()
         fm = parse_readme(out / "README.md").frontmatter
-        assert fm.get("generator", "").startswith("arkiv v")
+        # Spec section 5: a database with no stored generator is stamped
+        # "arkiv <version>" (0.4 wrote "arkiv v<version>" on every export).
+        from arkiv import __version__
+
+        assert fm.get("generator") == f"arkiv {__version__}"
         # datetime is stamped as the most-recent-export time (ISO 8601 UTC).
         assert isinstance(fm.get("datetime"), str)
         assert fm["datetime"].startswith("20")
@@ -173,7 +177,8 @@ class TestSchemaInReadme:
         assert BEGIN_SENTINEL in readme_text
 
     def test_export_sets_arkiv_format(self, tmp_path):
-        """Exported README has arkiv_format: '0.2' in frontmatter."""
+        """Exported README has arkiv_format: '0.3' in frontmatter (format 0.3,
+        spec sections 3 and 5; 0.4 wrote '0.2')."""
         db = Database(tmp_path / "test.db")
         f = tmp_path / "data.jsonl"
         f.write_text('{"content": "hi"}\n')
@@ -182,7 +187,7 @@ class TestSchemaInReadme:
         db.export(out)
         db.close()
         readme = parse_readme(out / "README.md")
-        assert readme.frontmatter.get("arkiv_format") == "0.2"
+        assert readme.frontmatter.get("arkiv_format") == "0.3"
 
 
 class TestTemporalSlicing:
@@ -334,12 +339,21 @@ class TestNestedExport:
         from arkiv.readme import parse_readme
         readme = parse_readme(out / "convos" / "README.md")
         assert readme.frontmatter["name"] == "convos"
-        assert readme.frontmatter["record_count"] == 1
-        assert readme.frontmatter["arkiv_format"] == "0.2"
+        # Decision 6: record_count is live data, kept in schema.yaml, and no
+        # longer written to a container README; format 0.3 (spec section 5).
+        assert "record_count" not in readme.frontmatter
+        assert readme.frontmatter["arkiv_format"] == "0.3"
         assert readme.frontmatter["contents"] == [{"path": "convos.jsonl"}]
 
     def test_nested_collection_ordering_from_original(self, tmp_path):
-        """Collections appear in order from original README contents."""
+        """The stored README's contents order is kept by the default layout;
+        a forced layout lists collections in collection order.
+
+        Decisions 4 and 5 (spec section 4, "What export does with
+        contents"): collection order is import order, template entries keep
+        their position, and under ``nested=True`` the template's ``.jsonl``
+        entries are dropped. 0.4 sorted the nested listing by the template.
+        """
         from arkiv.readme import Readme
         db = self._make_db(tmp_path)
         readme = Readme(
@@ -352,13 +366,18 @@ class TestNestedExport:
             },
         )
         db._store_readme_metadata(readme)
+        flat = tmp_path / "flat"
+        db.export(flat)
         out = tmp_path / "out"
         db.export(out, nested=True)
         db.close()
         from arkiv.readme import parse_readme
+        top = parse_readme(flat / "README.md")
+        paths = [c["path"] for c in top.frontmatter["contents"]]
+        assert paths == ["books.jsonl", "convos.jsonl"]
         top = parse_readme(out / "README.md")
         paths = [c["path"] for c in top.frontmatter["contents"]]
-        assert paths.index("books/") < paths.index("convos/")
+        assert paths == ["convos/", "books/"]
 
     def test_nested_rejects_unsafe_collection_name(self, tmp_path):
         """Even if a bad name somehow reaches the DB, nested export rejects it."""

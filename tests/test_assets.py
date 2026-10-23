@@ -141,7 +141,9 @@ class TestAssetSafety:
         with pytest.raises(ValueError, match="unsafe asset path"):
             db.export(tmp_path / "out")
         db.close()
-        assert (tmp_path / "out" / "README.md").read_bytes() != b"pwned"
+        # Spec section 2: the row is refused before anything is written, so
+        # there is no README at all (0.4.1 wrote it, then failed).
+        assert not (tmp_path / "out" / "README.md").exists()
 
     @pytest.mark.parametrize(
         "rel",
@@ -190,7 +192,8 @@ class TestAssetSafety:
         with pytest.raises(ValueError, match="unsafe asset path"):
             db.export(out)
         db.close()
-        assert (out / "README.md").read_bytes() != b"pwned"
+        # Refused before anything is written (spec section 2).
+        assert not (out / "README.md").exists()
 
     def test_export_refuses_media_path_through_symlink_out_of_archive(self, tmp_path):
         db = Database(tmp_path / "x.db")

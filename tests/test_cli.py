@@ -1367,7 +1367,11 @@ class TestMalformedInputCleanErrors:
             ],
         )
         r = run_arkiv("convert", str(db), str(tmp_path / "out"))
-        _assert_clean_error(r, "cannot write asset")
+        # Now refused by the member check every writer shares, before
+        # anything is written (spec section 2); 0.4.1 said "cannot write
+        # asset" halfway through the export.
+        _assert_clean_error(r, "cannot write 'media/a'")
+        assert not (tmp_path / "out").exists()
 
 
 BOM = "\ufeff"
@@ -1405,11 +1409,102 @@ def test_fix_does_not_add_a_bom(tmp_path):
 
 
 @pytest.mark.parametrize("ext", [".zip", ".tar.gz"])
-def test_convert_to_bundle_in_missing_directory_errors(tmp_path, ext):
+def test_convert_to_bundle_in_missing_directory_creates_it(tmp_path, ext):
+    import sqlite3
+
+    # Spec section 1: export writes a bundle with write_bundle, through the
+    # pipeline write_archive uses, which creates the bundle's directory as a
+    # directory output always did (0.4.1 packed a tempdir and refused). A
+    # failed write still removes the directories it created.
     archive = _simple_archive(tmp_path / "archive")
     assert run_arkiv("convert", str(archive)).returncode == 0
     missing = tmp_path / "nope"
     r = run_arkiv("convert", str(archive / "arkiv.db"), str(missing / f"b{ext}"))
-    assert r.returncode == 1
-    assert f"Output directory does not exist: {missing}" in r.stderr
+    assert r.returncode == 0, r.stderr
+    assert sorted(p.name for p in missing.iterdir()) == [f"b{ext}"]
     assert ".arkiv-" not in r.stderr and "Traceback" not in r.stderr
+    (tmp_path / "x.db").write_bytes(b"")
+    conn = sqlite3.connect(str(tmp_path / "x.db"))
+    conn.execute("CREATE TABLE records (id INTEGER PRIMARY KEY, collection TEXT)")
+    conn.execute("INSERT INTO records (collection) VALUES ('media')")
+    conn.commit()
+    conn.close()
+    gone = tmp_path / "gone"
+    r = run_arkiv("convert", str(tmp_path / "x.db"), str(gone / f"b{ext}"))
+    assert r.returncode == 1 and "reserved" in r.stderr
+    assert not gone.exists()
+
+
+def _nested_archive_db(tmp_path):
+    from arkiv import write_archive
+
+    src = tmp_path / "src"
+    write_archive(
+        src,
+        {"a": [{"content": "x"}], "b": [{"content": "y"}]},
+        name="N",
+        description="n",
+        generator="g 1",
+        nested=True,
+        datetime="2026-10-21T12:00:00Z",
+    )
+    db_path = tmp_path / "n.db"
+    r = run_arkiv("convert", str(src), str(db_path))
+    assert r.returncode == 0, r.stderr
+    return db_path
+
+
+def test_convert_flat_flag(tmp_path):
+    db_path = _nested_archive_db(tmp_path)
+    out = tmp_path / "out"
+    r = run_arkiv("convert", str(db_path), str(out), "--flat")
+    assert r.returncode == 0, r.stderr
+    assert sorted(p.name for p in out.iterdir()) == [
+        "README.md",
+        "a.jsonl",
+        "b.jsonl",
+        "schema.yaml",
+    ]
+    # No flag: the stored (nested) layout comes back.
+    again = tmp_path / "again"
+    r = run_arkiv("convert", str(db_path), str(again))
+    assert r.returncode == 0, r.stderr
+    assert (again / "a" / "a.jsonl").is_file() and (again / "a" / "README.md").is_file()
+
+
+def test_nested_and_flat_conflict(tmp_path):
+    db_path = _nested_archive_db(tmp_path)
+    r = run_arkiv("convert", str(db_path), str(tmp_path / "o"), "--nested", "--flat")
+    assert r.returncode == 2
+    assert "not allowed with" in r.stderr
+    assert not (tmp_path / "o").exists()
+    # Into a database --flat is a hard error, like --nested.
+    src = tmp_path / "s"
+    src.mkdir()
+    (src / "c.jsonl").write_text('{"content": "x"}\n')
+    r = run_arkiv("convert", str(src), str(tmp_path / "x.db"), "--flat")
+    assert r.returncode == 1
+    assert "--flat" in r.stderr and "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("ext", [".zip", ".tar.gz"])
+def test_convert_db_to_zip_without_tempdir(tmp_path, monkeypatch, ext):
+    import tempfile
+
+    from arkiv import cli
+    from arkiv.bundle import iter_jsonl
+
+    db_path = _nested_archive_db(tmp_path)
+    real = tempfile.TemporaryDirectory
+
+    def guarded(*args, **kwargs):
+        if sys._getframe(1).f_globals.get("__name__") == "arkiv.cli":
+            raise AssertionError("cmd_convert must not stage through a tempdir")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", guarded)
+    out = tmp_path / f"out{ext}"
+    monkeypatch.setattr(sys, "argv", ["arkiv", "convert", str(db_path), str(out)])
+    cli.main()
+    assert [r["content"] for r in iter_jsonl(out, "a/a.jsonl")] == ["x"]
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == []

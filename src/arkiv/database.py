@@ -7,31 +7,36 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Union
 
 import yaml
 
 from .archive import (
     ArchiveLayout,
+    ArchiveSpec,
     CollectionSource,
+    CollectionSpec,
+    StalePaths,
+    _utc_stamp,
     discover_layout,
+    plain_paragraph,
     validate_collection_name,
 )
 from .bundle import (
+    Member,
     _atomic_replace,
-    _within,
     is_fingerprinted,
     iter_source_files,
     safe_relpath,
 )
 from .readme import Readme
-from .record import Record, normalize_timestamp, parse_jsonl
+from .record import _STRING_FIELDS, Record, normalize_timestamp, parse_jsonl
 from .schema import (
     SchemaAccumulator,
     SchemaEntry,
     CollectionSchema,
     FieldEntry,
-    discover_schema,
+    _is_curated_entry,
     discover_schema_from_metadata,
     merge_collection,
     merge_schema,
@@ -92,18 +97,6 @@ def _source_signature(source: Union[str, Path]) -> str:
     for relposix, size, mtime_ns in sorted(entries):
         h.update(f"{relposix}\0{size}\0{mtime_ns}\n".encode("utf-8"))
     return h.hexdigest()
-
-
-def _collection_name_from_path(path: str) -> str:
-    """Extract collection name from a contents entry path.
-
-    Handles both flat form ("conversations.jsonl") and nested form
-    ("conversations/"). Python 3.8 compatible (no str.removesuffix).
-    """
-    name = path.rstrip("/")
-    if name.endswith(".jsonl"):
-        name = name[: -len(".jsonl")]
-    return name
 
 
 def _is_media_asset_path(rel: Any) -> bool:
@@ -179,6 +172,61 @@ def _curated_view(
     if root is not None and container is not None:
         return overlay_curated(root, container)
     return container if container is not None else root
+
+
+def _export_path(row: CollectionRow, nested: Optional[bool]) -> str:
+    """Where export writes a collection (spec section 3, "Layout on
+    export"): its stored path, or ``<name>.jsonl`` with none; ``nested``
+    True or False forces ``<name>/<name>.jsonl`` or ``<name>.jsonl``."""
+    name = row.name
+    if nested:
+        return f"{name}/{name}.jsonl"
+    if nested is None and row.path is not None:
+        return row.path
+    return f"{name}.jsonl"
+
+
+def _generated_readme(row: CollectionRow) -> Readme:
+    """The README of a per-collection container ``nested=True`` creates."""
+    frontmatter: Dict[str, Any] = {"name": row.name}
+    if _has_text(row.description):
+        frontmatter["description"] = row.description
+    return Readme(frontmatter=frontmatter, body="")
+
+
+def _stored_metadata(text: Any, where: str) -> Optional[Dict[str, Any]]:
+    """A ``records.metadata`` cell as a dict: NULL, or JSON object text."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        raise ValueError(f"{where}: metadata is {type(text).__name__}, not text")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise ValueError(f"{where}: metadata is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{where}: metadata is not a JSON object")
+    return data
+
+
+def _stored_text(value: Any, what: str) -> Optional[str]:
+    """A stored text cell (README frontmatter or body): NULL or text."""
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{what} is {type(value).__name__}, not text")
+    return value
+
+
+def _json_object(text: Any, what: str) -> Dict[str, Any]:
+    """A stored JSON column that must hold an object (``{}`` for NULL)."""
+    if text is None:
+        return {}
+    try:
+        data = json.loads(text) if isinstance(text, str) else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError(f"{what} is not a JSON object: {text!r}")
+    return data
 
 
 def _allow_all(*_args: Any) -> int:
@@ -503,7 +551,9 @@ class Database:
                 path=row[1],
                 description=row[2],
                 uri=row[3],
-                field_docs=json.loads(row[4]) if row[4] is not None else {},
+                field_docs=_json_object(
+                    row[4], f"_collections.fields of {row[0]!r}"
+                ),
             )
             for row in rows
         ]
@@ -525,14 +575,15 @@ class Database:
             else:
                 readmes[directory] = Readme(
                     frontmatter=self._parse_stored_frontmatter(frontmatter),
-                    body=body or "",
+                    body=_stored_text(body, f"the stored README of {directory!r}")
+                    or "",
                 )
         return readmes
 
     def _parse_stored_frontmatter(self, text: Optional[str]) -> Dict[str, Any]:
         """Stored YAML frontmatter text as a dict (``{}`` if absent or not a
         mapping); invalid YAML raises ``ValueError`` naming the database."""
-        if text is None:
+        if _stored_text(text, "stored README frontmatter") is None:
             return {}
         try:
             data = yaml.safe_load(text)
@@ -686,14 +737,6 @@ class Database:
         with self._transaction():
             self._save_schema_entries(collection, merge_schema(schema, stored))
 
-    def _load_schema_descriptions(self, collection: str) -> Dict[str, str]:
-        """Load existing schema descriptions for a collection."""
-        return {
-            key: entry.description
-            for key, entry in self._load_schema_entries(collection).items()
-            if entry.description is not None
-        }
-
     def _load_schema_entries(self, collection: str) -> Dict[str, SchemaEntry]:
         """Load the stored ``_schema`` rows for a collection, in stored order.
 
@@ -719,7 +762,13 @@ class Database:
                 values=json.loads(row[3]) if row[3] is not None else None,
                 example=json.loads(row[5]) if row[5] is not None else None,
                 description=row[4],
-                value_descriptions=json.loads(row[6]) if row[6] is not None else None,
+                value_descriptions=(
+                    _json_object(
+                        row[6], f"_schema.value_descriptions of {collection}.{row[0]}"
+                    )
+                    if row[6] is not None
+                    else None
+                ),
             )
             for row in rows
         }
@@ -946,7 +995,7 @@ class Database:
 
         return Readme(
             frontmatter=self._parse_stored_frontmatter(meta.get("readme_frontmatter")),
-            body=meta.get("readme_body", ""),
+            body=_stored_text(meta.get("readme_body"), "stored README body") or "",
         )
 
     def _has_column(self, table: str, column: str) -> bool:
@@ -962,232 +1011,212 @@ class Database:
     def export(
         self,
         output_dir: Union[str, Path],
-        nested: bool = False,
+        nested: Optional[bool] = None,
         since: Optional[str] = None,
         until: Optional[str] = None,
     ) -> None:
-        """Export database to JSONL files + README.md + schema.yaml.
+        """Export the database as an archive: JSONL, README.md, schema.yaml
+        and ``media/``, through the member builder ``write_archive`` uses, so
+        the same data gives the same bytes (spec sections 1, 2).
 
         Args:
-            output_dir: Directory to write exported files.
-            nested: Create a subdirectory per collection with its own README
-                and schema.yaml.
+            output_dir: The archive to write: a directory, or a ``.zip`` /
+                ``.tar.gz`` / ``.tgz`` bundle (form by extension).
+            nested: None (the default) puts each collection at its stored
+                path, re-creating the imported layout; True forces
+                ``<name>/<name>.jsonl`` with a README per collection; False
+                forces every collection to the root.
             since: Include records with timestamp >= this ISO 8601 date.
-            until: Include records through this ISO 8601 date.
+            until: Include records through this ISO 8601 date. With either
+                bound, a collection left with no records is not written.
+
+        The stored root README keeps its frontmatter, ``generator`` and
+        ``datetime`` included; each is stamped only when absent (spec
+        section 5). Writing over an existing archive directory prunes it
+        (spec section 2), but refuses to delete media files when the
+        directory changed since this database last saw it. A crafted
+        database (wrongly typed columns, an asset path outside ``media/``)
+        raises ``ValueError``.
         """
+        from .archive import write_spec
+
+        target = Path(output_dir)
+        spec = self._archive_spec(target, nested, since, until)
+        write_spec(target, spec, before_write=self._media_prune_guard(target))
+
+    def _archive_spec(
+        self,
+        target: Path,
+        nested: Optional[bool],
+        since: Optional[str],
+        until: Optional[str],
+    ) -> ArchiveSpec:
+        """The archive this database holds, as :func:`archive.build_members`
+        takes it: stored README, collections in collection order (decision
+        4), their layout, curation and lazily read records, and media."""
         from . import __version__
-        from .readme import Readme, save_readme
-        from .render import render_schema_detail, render_schema_summary, inject_schema_block
-        from .schema import CollectionSchema, save_schema_yaml
         from .timefilter import build_time_filter
 
-        output_dir = Path(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
         time_clause, time_params = build_time_filter(since, until)
+        stored = self._load_readme_metadata()
+        frontmatter = dict(stored.frontmatter) if stored is not None else {}
+        if frontmatter.get("generator") is None:
+            frontmatter["generator"] = f"arkiv {__version__}"
+        if frontmatter.get("datetime") is None:
+            frontmatter["datetime"] = _utc_stamp()
+        body = stored.body if stored is not None else ""
+        if not body.strip():
+            # Decision 13: only an empty body gets the opening paragraph, so a
+            # round trip of a write_archive archive does not add a second.
+            name = frontmatter.get("name")
+            if not isinstance(name, str):
+                name = target.resolve().name
+            body = plain_paragraph(name, str(frontmatter["generator"]))
 
-        schemas = {}
-        contents = []
-
-        # Get stored README for collection ordering and descriptions
-        stored_readme = self._load_readme_metadata()
-        stored_contents_map = {}
-        stored_order = []
-        if stored_readme:
-            # A null contents imports as empty, so it can be stored that way.
-            for item in stored_readme.frontmatter.get("contents") or []:
-                if isinstance(item, dict) and "path" in item:
-                    stored_contents_map[item["path"]] = item
-                    # Extract collection name from stored path (strip .jsonl or trailing /)
-                    p = item["path"]
-                    if p.endswith(".jsonl"):
-                        stored_order.append(p[:-6])
-                    elif p.endswith("/"):
-                        stored_order.append(p[:-1])
-
-        for row in self.conn.execute(
-            "SELECT DISTINCT collection FROM records"
-        ):
-            coll_name = row[0]
-            _validate_collection_name(coll_name)
-
-            if nested:
-                coll_dir = output_dir / coll_name
-                coll_dir.mkdir(parents=True, exist_ok=True)
-                jsonl_path = coll_dir / f"{coll_name}.jsonl"
-            else:
-                jsonl_path = output_dir / f"{coll_name}.jsonl"
-
-            # Emit the original (pre-normalization) timestamp so the
-            # directory form is lossless, while the WHERE clause still filters
-            # on the normalized UTC `timestamp`. Pre-migration databases
-            # without the column fall back to `timestamp`.
-            ts_expr = (
-                "COALESCE(timestamp_original, timestamp)"
-                if self._has_column("records", "timestamp_original")
-                else "timestamp"
+        rows = self.load_collections()
+        known = {row.name for row in rows}
+        rows.extend(
+            CollectionRow(name=r[0])
+            for r in self.conn.execute(
+                "SELECT DISTINCT collection FROM records ORDER BY collection"
             )
-            base_sql = (
-                f"SELECT mimetype, uri, content, {ts_expr}, metadata "
-                "FROM records WHERE collection = ?"
+            if r[0] not in known
+        )
+        for row in rows:  # before any path is built from a name, or counted
+            validate_collection_name(row.name)
+        if time_clause:
+            rows = [
+                row
+                for row in rows
+                if self._filtered_count(row.name, time_clause, time_params) > 0
+            ]
+
+        collections = [
+            CollectionSpec(
+                name=row.name,
+                path=_export_path(row, nested),
+                records=self._export_records(row.name, time_clause, time_params),
+                description=row.description,
+                uri=row.uri,
+                field_docs=dict(row.field_docs),
+                key_docs={
+                    key: entry
+                    for key, entry in self._load_schema_entries(row.name).items()
+                    if _is_curated_entry(entry)
+                },
             )
-            params: list = [coll_name]
-            if time_clause:
-                base_sql += f" AND {time_clause}"
-                params.extend(time_params)
-            base_sql += " ORDER BY id"
-
-            count = 0
-            with open(jsonl_path, "w", encoding="utf-8") as f:
-                for rec_row in self.conn.execute(base_sql, params):
-                    record = Record(
-                        mimetype=rec_row[0],
-                        uri=rec_row[1],
-                        content=rec_row[2],
-                        timestamp=rec_row[3],
-                        metadata=json.loads(rec_row[4])
-                        if rec_row[4]
-                        else None,
-                    )
-                    f.write(record.to_json() + "\n")
-                    count += 1
-
-            # Skip empty collections after filtering
-            if count == 0:
-                jsonl_path.unlink()
-                if nested:
-                    try:
-                        coll_dir.rmdir()
-                    except OSError:
-                        pass
-                continue
-
-            # Build collection schema
-            if since or until:
-                # Two-pass: recompute schema from the filtered JSONL
-                auto_schema = discover_schema(jsonl_path)
-                descs = self._load_schema_descriptions(coll_name)
-                for key, entry in auto_schema.items():
-                    if key in descs:
-                        entry.description = descs[key]
-                metadata_keys_dict = auto_schema
-            else:
-                # Existing behavior: read from _schema table
-                metadata_keys_dict = self._load_schema_entries(coll_name)
-            coll_schema = CollectionSchema(
-                record_count=count,
-                metadata_keys=metadata_keys_dict,
-            )
-            schemas[coll_name] = coll_schema
-
-            if nested:
-                # Write per-collection schema.yaml
-                save_schema_yaml({coll_name: coll_schema}, coll_dir / "schema.yaml")
-
-                # Write per-collection README
-                coll_readme = Readme(
-                    frontmatter={
-                        "name": coll_name,
-                        "record_count": count,
-                        "generator": f"arkiv v{__version__}",
-                        "arkiv_format": "0.2",
-                        "contents": [{"path": f"{coll_name}.jsonl"}],
-                    },
-                )
-                detail_block = render_schema_detail(
-                    coll_schema, heading="## Metadata Keys"
-                )
-                coll_readme.body = inject_schema_block("", detail_block)
-                save_readme(coll_readme, coll_dir / "README.md")
-
-                contents.append({"path": f"{coll_name}/"})
-            else:
-                contents.append({"path": f"{coll_name}.jsonl"})
-
-        # Apply collection ordering from stored README
-        if stored_order:
-            def _sort_key(item):
-                name = _collection_name_from_path(item["path"])
-                if name in stored_order:
-                    return (0, stored_order.index(name))
-                return (1, name)
-            contents.sort(key=_sort_key)
-
-        # Restore README metadata from _metadata table
-        readme = stored_readme if stored_readme else Readme()
-
-        # Ensure contents list in frontmatter reflects actual collections
-        # Preserve existing descriptions from stored frontmatter
-        updated_contents = []
-        for item in contents:
-            # Look up stored description using both flat and nested path forms
-            coll_name = _collection_name_from_path(item["path"])
-            stored = stored_contents_map.get(f"{coll_name}.jsonl", {})
-            if not stored.get("description"):
-                stored = stored_contents_map.get(f"{coll_name}/", {})
-            entry = {"path": item["path"]}
-            if "description" in stored:
-                entry["description"] = stored["description"]
-            updated_contents.append(entry)
-
-        readme.frontmatter["contents"] = updated_contents
-        readme.frontmatter["arkiv_format"] = "0.2"
-        # Stamp the tool/version and the most-recent-export time (SPEC 1.3),
-        # so a fresh export is self-describing even when the database carried
-        # no stored README frontmatter.
-        from datetime import datetime, timezone
-
-        readme.frontmatter["generator"] = f"arkiv v{__version__}"
-        readme.frontmatter["datetime"] = datetime.now(timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
+            for row in rows
+        ]
+        stored_readmes = self.load_readmes()
+        if nested is None:
+            containers = stored_readmes
+        elif nested:
+            containers = {
+                row.name: stored_readmes.get(row.name) or _generated_readme(row)
+                for row in rows
+            }
+        else:
+            containers = {}
+        return ArchiveSpec(
+            frontmatter=frontmatter,
+            body=body,
+            collections=collections,
+            contents=frontmatter.get("contents"),
+            containers=containers,
+            media=self._export_media(),
+            forced_layout=nested is not None,
         )
 
-        summary = render_schema_summary(schemas, heading="## Collections")
-        readme.body = inject_schema_block(readme.body, summary)
+    def _filtered_count(self, collection: Any, clause: str, params: List[str]) -> int:
+        count: int = self.conn.execute(
+            f"SELECT COUNT(*) FROM records WHERE collection = ? AND {clause}",
+            [collection, *params],
+        ).fetchone()[0]
+        return count
 
-        save_readme(readme, output_dir / "README.md")
+    def _export_records(
+        self, collection: str, clause: str, params: List[str]
+    ) -> Iterator[Record]:
+        """A collection's records in id order, read lazily, each column
+        type-checked. The timestamp is the exact input
+        (``COALESCE(timestamp_original, timestamp)``), so the directory form
+        is lossless, while the filter compares the normalized column; a
+        pre-migration database without ``timestamp_original`` (opened
+        read-only) emits ``timestamp``."""
+        ts_expr = (
+            "COALESCE(timestamp_original, timestamp)"
+            if self._has_column("records", "timestamp_original")
+            else "timestamp"
+        )
+        columns = ", ".join(ts_expr if f == "timestamp" else f for f in _STRING_FIELDS)
+        sql = (
+            f"SELECT id, {columns}, metadata FROM records WHERE collection = ?"
+            + (f" AND {clause}" if clause else "")
+            + " ORDER BY id"
+        )
+        for row in self.conn.execute(sql, [collection, *params]):
+            where = f"collection {collection!r}, record id {row[0]}"
+            text = dict(zip(_STRING_FIELDS, row[1:-1]))
+            for column, value in text.items():
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(
+                        f"{where}: {column} is {type(value).__name__}, not text"
+                    )
+            yield Record(**text, metadata=_stored_metadata(row[-1], where))
 
-        # Write schema.yaml
-        save_schema_yaml(schemas, output_dir / "schema.yaml")
-
-        # Reconstruct binary assets (media/) from the _assets table. Assets
-        # are not timestamped, so a temporal slice still writes all of them
-        # rather than risk leaving a referenced resource dangling.
-        self._export_assets(output_dir)
-
-    def _export_assets(self, output_dir: Path) -> None:
-        """Write every row of _assets back to ``output_dir/<path>``.
-
-        Each path must be a canonical path under ``media/`` (see
-        ``_is_media_asset_path``), and its resolved location must stay inside
-        the resolved ``media/`` directory. This defends against a crafted
-        database whose asset rows name files elsewhere in the archive or
-        escape it. Databases created before the _assets table existed simply
-        have nothing to write.
-        """
+    def _export_media(self) -> Dict[str, Member]:
+        """The ``_assets`` rows as ``media/`` members. Each path must be a
+        canonical path under ``media/`` (``_is_media_asset_path``), so a
+        crafted row cannot name ``README.md`` or a JSONL file. A database
+        from before the table has no media."""
         try:
-            rows = self.conn.execute("SELECT path, content FROM _assets").fetchall()
+            rows = self.conn.execute(
+                "SELECT path, content FROM _assets ORDER BY path"
+            ).fetchall()
         except sqlite3.OperationalError:
-            return  # pre-_assets database: no assets to reconstruct
-
-        media_root = output_dir.resolve() / _MEDIA_DIRNAME
-        for row in rows:
-            rel, content = row[0], row[1]
+            return {}
+        media: Dict[str, Member] = {}
+        for rel, content in rows:
             if not _is_media_asset_path(rel):
                 raise ValueError(
                     f"unsafe asset path (outside {_MEDIA_DIRNAME}/): {rel!r}"
                 )
-            dest = output_dir / rel
-            if not _within(dest, media_root):
+            if content is None:
+                content = b""
+            if not isinstance(content, bytes):
                 raise ValueError(
-                    f"unsafe asset path (escapes {_MEDIA_DIRNAME}/): {rel!r}"
+                    f"asset {rel!r}: content is {type(content).__name__}, not a BLOB"
                 )
-            try:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(content if content is not None else b"")
-            except OSError as e:
-                # Rows like media/a and media/a/b cannot both be written.
-                raise ValueError(f"cannot write asset {rel!r}: {e}") from None
+            media[rel] = content
+        return media
+
+    def _media_prune_guard(self, target: Path) -> Callable[[StalePaths], None]:
+        """The pre-write hook of a directory export (spec section 2): pruning
+        ``media/`` deletes files, so it is allowed only when ``target`` is
+        the directory this database last saw (its stored source
+        fingerprint). Otherwise a file put in ``media/`` by hand would be
+        lost; refuse, naming the files. The mirror of
+        :func:`refuse_unexported_writes`."""
+
+        def guard(stale: StalePaths) -> None:
+            media = [
+                f for f in stale.files if PurePosixPath(f).parts[0] == _MEDIA_DIRNAME
+            ]
+            if not media:
+                return
+            stored = self.get_metadata_value("source_fingerprint")
+            if stored is not None and stored == _source_fingerprint(target):
+                return
+            raise ValueError(
+                f"{target} has media files that {self.path} does not hold: "
+                f"{', '.join(media)}. The directory changed since the database "
+                "last saw it, so exporting would delete files it never had. "
+                f"Convert the directory into the database first "
+                f"(`arkiv convert {target} {self.path}`), or remove the files, "
+                "then export again."
+            )
+
+        return guard
 
     def import_assets(self, source_dir: Union[str, Path]) -> int:
         """Slurp an archive's ``media/`` subtree into the ``_assets`` table.

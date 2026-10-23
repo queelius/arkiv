@@ -6,6 +6,7 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
+from typing import Optional
 
 from . import __version__
 
@@ -51,19 +52,26 @@ def cmd_convert(args):
       - input .db, no output        → writes directory at ``./exported/``
 
     Output may be a bundle (``.zip`` / ``.tar.gz`` / ``.tgz``) when
-    producing a directory; the directory is built then packed.
+    producing a directory; ``export`` writes it directly.
 
-    Flags ``--nested`` / ``--since`` / ``--until`` apply only when
-    producing a directory.
+    Flags ``--nested`` / ``--flat`` / ``--since`` / ``--until`` apply only
+    when producing a directory. With neither ``--nested`` nor ``--flat``,
+    each collection goes back to its stored path.
     """
     import tempfile
 
-    from .bundle import is_bundle, pack_bundle, unpack_bundle
+    from .bundle import is_bundle, unpack_bundle
     from .database import Database, build_database, refuse_unexported_writes
 
     input_path = Path(args.input)
 
-    nested = getattr(args, "nested", False)
+    # --nested and --flat force a layout (mutually exclusive); neither keeps
+    # each collection's stored path.
+    nested: Optional[bool] = None
+    if getattr(args, "nested", False):
+        nested = True
+    elif getattr(args, "flat", False):
+        nested = False
     since = getattr(args, "since", None)
     until = getattr(args, "until", None)
 
@@ -73,22 +81,14 @@ def cmd_convert(args):
             raise FileNotFoundError(f"Database not found: {input_path}")
         output = Path(args.output) if args.output else Path("./exported")
 
-        if is_bundle(output):
-            with tempfile.TemporaryDirectory(prefix="arkiv-convert-") as tmp:
-                db = Database(input_path, read_only=True)
-                try:
-                    db.export(tmp, nested=nested, since=since, until=until)
-                finally:
-                    db.close()
-                pack_bundle(Path(tmp), output)
-            print(f"Converted {input_path.name} → {output}")
-            return
-
         db = Database(input_path, read_only=True)
         try:
             db.export(output, nested=nested, since=since, until=until)
         finally:
             db.close()
+        if is_bundle(output):
+            print(f"Converted {input_path.name} → {output}")
+            return
         if not (since or until):
             # A full export means every write now exists in a directory form,
             # so a later rebuild loses nothing: record that directory and
@@ -113,9 +113,9 @@ def cmd_convert(args):
         return
 
     # Directory / JSONL / README / bundle → DB
-    if any([nested, since, until]):
+    if nested is not None or since or until:
         raise ValueError(
-            "--nested, --since, --until apply only when producing a "
+            "--nested, --flat, --since, --until apply only when producing a "
             "directory (converting a database to directory form). They "
             "cannot be used when converting into a database."
         )
@@ -581,10 +581,19 @@ def main():
             "input .db → ./exported/"
         ),
     )
-    p_convert.add_argument(
+    layout = p_convert.add_mutually_exclusive_group()
+    layout.add_argument(
         "--nested",
         action="store_true",
         help="When producing a directory: one subdirectory per collection",
+    )
+    layout.add_argument(
+        "--flat",
+        action="store_true",
+        help=(
+            "When producing a directory: every collection at the root "
+            "(default: each collection at its stored path)"
+        ),
     )
     p_convert.add_argument(
         "--since",
