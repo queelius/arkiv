@@ -73,7 +73,7 @@ A `timestamp` is either **zoned** or not.
 A zoned timestamp is an [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) `date-time`, with these relaxations and limits:
 
 - a single space MAY replace the `T` between date and time (what many languages print by default);
-- the fraction of a second MAY have 1 to 9 digits;
+- the fraction of a second MAY have 1 to 9 digits (a value with 10 or more is not zoned);
 - the zone is `Z`, `z`, or `+HH:MM` / `-HH:MM`;
 - the separator is `T` or a space only (a lowercase `t` is not accepted), the seconds field is `00` to `59` (no leap second), and the instant MUST fall between years 0001 and 9999 once converted to UTC.
 
@@ -181,7 +181,8 @@ Which `.jsonl` files are collections is decided by one rule:
 Further rules:
 
 - The `.jsonl` suffix is matched case-sensitively: `DATA.JSONL` is not a collection.
-- An entry that names anything else (a `notes.pdf`, a link to `schema.yaml`, a missing path, a `.jsonl.gz` file) is information for readers. A reader MUST NOT import it as a collection and MUST keep it in `contents` on re-export.
+- An entry that names anything else (a `notes.pdf`, a link to `schema.yaml`, a `.jsonl.gz` file, a missing path that does not end in `.jsonl`) is information for readers. A reader MUST NOT import it as a collection and MUST keep it in `contents` on re-export.
+- An entry ending in `.jsonl` whose file is missing names a collection that is gone. It is not imported, and a writer drops it from `contents` on re-export.
 - `contents` MUST be a list. An entry is a mapping with a `path` and MAY carry a `description` and other keys; a reader MUST keep every key of an entry on re-export. An entry without a `path` is ignored.
 - Compressed collections (`.jsonl.gz`) are not part of the directory form.
 - Hidden files (names starting with `.`) and symbolic links are never collections when scanning.
@@ -233,7 +234,7 @@ A bundle is the directory form packed as `.zip` (DEFLATE) or `.tar.gz` (also `.t
 Some files in an archive are not records and not written by arkiv. `FIXITY.sha256` at an archive root (from longecho fixity) and a `site/` directory (from a viewer or `longecho build`) are the known ones.
 
 - They are not collections.
-- A writer that re-exports into an existing archive directory MAY delete the previous collection files it no longer writes (those the previous README listed, or the scan found), and MAY prune `media/` as described above. It MUST NOT delete any other file. `site/`, `FIXITY.sha256`, a listed `notes.pdf`, and unlisted files all survive. A surviving `FIXITY.sha256` is then stale; regenerating it is the fixity tool's job.
+- A writer that re-exports into an existing archive directory MAY delete the previous collection files it no longer writes (those the previous README listed, or the scan found), and MAY prune `media/` as described above. A previous container that is no longer written MAY lose its README.md and schema.yaml, but only when nothing else is left in it. Directories left empty by this pruning MAY be removed. It MUST NOT delete any other file. `site/`, `FIXITY.sha256`, a listed `notes.pdf`, and unlisted files all survive. A surviving `FIXITY.sha256` is then stale; regenerating it is the fixity tool's job.
 
 ### Merging archives
 
@@ -375,7 +376,9 @@ email:
 | `values` | live | The distinct values, for a low-cardinality scalar key |
 | `example` | live | One example value, when `values` is absent |
 | `description` | curated | What the key means |
-| `value_descriptions` | curated | A mapping from a value (as a string) to what it means. It MAY name values absent from the data. |
+| `value_descriptions` | curated | A mapping from a value's name to what it means. It MAY name values absent from the data. |
+
+A value's **name**, the key it has in `value_descriptions`, is the string itself for a string value, and the value's JSON text for anything else: `true`, `false`, `null`, `1`, `2.5`. A reader MUST name a non-string YAML key the same way, so `true:` and `'true':` are the same entry, and a writer writes names as strings. A string and a non-string value with the same text (`"1"` and `1`) share a name.
 
 A writer SHOULD omit a curated field that has no text, and a `fields` entry for a known field with no records and no description.
 
@@ -492,13 +495,13 @@ Rules:
 
 For each metadata key, track its distinct values:
 
-- **Scalar values** (string, number, boolean): add to the set of distinct values. Two values are the same when they are equal JSON values. An implementation MAY also treat a boolean and a number that compare equal in its language (`true` and `1`, `false` and `0`) as the same value, and `1` and `1.0` as the same number; the reference implementation does. A producer that needs them kept apart should not mix booleans and numbers under one key.
+- **Scalar values** (string, number, boolean): add to the set of distinct values. A value's identity is its JSON text, so `1`, `1.0`, and `true` are three distinct values, and `"1"` (a string) is a fourth.
 - **Non-scalar values** (array, object, null): stop tracking values for this key; use `example` instead.
 - **Mixed types**: if a key has both scalar and non-scalar values across records, stop tracking.
 
 If the number of distinct values exceeds **20** (the enumeration threshold), stop tracking and use `example` instead.
 
-When values are tracked and all of them are strings, they MUST be sorted by Unicode code point. Otherwise their order is not specified, and a consumer MUST NOT depend on it.
+Tracked values MUST be written in this order: booleans first, then numbers, then strings. Within booleans and numbers, values are sorted by their JSON text (`false` before `true`; `10` before `2`, since the text is compared, not the number). Strings are sorted by the string itself, by Unicode code point. The order is therefore the same for the same data in every run and every implementation.
 
 When values are not tracked, record the first non-null observed value as `example`.
 

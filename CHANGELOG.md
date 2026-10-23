@@ -105,8 +105,15 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
   directory form is unchanged: exports write the original string.
 - The accepted zoned grammar is narrowed to RFC 3339 with the three
   relaxations above, parsed the same way on every Python. Inputs such as
-  `2024-01-01T00:00Z` (no seconds) or a `+0500` offset are now stored as
-  given (naive), not normalized.
+  `2024-01-01T00:00Z` (no seconds), a `+0500` offset, or a fraction of 10
+  or more digits are now stored as given (naive), not normalized.
+- A discovered value's identity and order are its JSON text: `1`, `1.0`,
+  and `true` are distinct values (they used to collapse into one), and
+  `values` are sorted booleans, then numbers, then strings, so
+  `schema.yaml` is byte-identical across runs for mixed-type values too.
+  All-string `values` sort as before.
+- `value_descriptions` keys for non-string values are their JSON text
+  (`true`, `1`, `null`), not Python's spelling (`True`, `None`).
 - `--since` / `--until` bounds are normalized the same way as stored
   timestamps.
 - Auto-db freshness uses a stat signature of the source files (paths,
