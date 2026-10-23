@@ -82,14 +82,23 @@ def stored_records(db_path):
     return [{**r, "metadata": json.loads(r["metadata"] or "null")} for r in rows]
 
 
-def media_records(root):
-    """Every record under ``root`` whose ``uri`` points into ``media/``."""
+def jsonl_records(root):
+    """Every record in every ``.jsonl`` file under ``root``, with its file."""
     for path in sorted(Path(root).rglob("*.jsonl")):
         for line in path.read_text("utf-8").splitlines():
-            record = json.loads(line)
-            uri = record.get("uri")
-            if isinstance(uri, str) and uri.startswith(MEDIA_PREFIX):
-                yield path, record
+            yield path, json.loads(line)
+
+
+def points_into_media(record):
+    uri = record.get("uri")
+    return isinstance(uri, str) and uri.startswith(MEDIA_PREFIX)
+
+
+def media_records(root):
+    """Every record under ``root`` whose ``uri`` points into ``media/``."""
+    for path, record in jsonl_records(root):
+        if points_into_media(record):
+            yield path, record
 
 
 def assert_compliant(out):
@@ -196,12 +205,22 @@ def test_recommended_media_mimetypes_durable(mimetype):
 
 
 def test_example_media_mimetypes_durable():
-    for path, record in media_records(ROOT / "examples"):
+    """A guard (spec section 9): a record in examples/ that points into
+    media/ names a durable type. No example has media today, so this bites
+    only once one does; test_producer_media_mimetypes_durable exercises real
+    media now. Counting what was scanned keeps a wrong path or an empty
+    examples/ from passing silently."""
+    scanned = 0
+    for path, record in jsonl_records(ROOT / "examples"):
+        scanned += 1
+        if not points_into_media(record):
+            continue
         mimetype = record.get("mimetype")
         assert isinstance(mimetype, str) and is_durable_mimetype(mimetype), (
             path,
             record["uri"],
         )
+    assert scanned >= 1
 
 
 @pytest.mark.parametrize("builder", producers.BUILDERS, ids=lambda b: b.__name__)
