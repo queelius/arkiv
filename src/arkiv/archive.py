@@ -128,17 +128,7 @@ def _resolve_contents_entry(base_dir: Path, archive_root: Path, raw: Any) -> Pat
     resolve (symlink loops, over-long names) fail closed as unsafe too.
     """
     unsafe = ValueError(f"unsafe contents path (must stay inside the archive): {raw!r}")
-    if not isinstance(raw, str):
-        raise unsafe
-    # Normalize like a bundle member name (``./a`` and ``a//b`` as 0.4.1 read
-    # them; ``a/`` is a directory entry), then validate. The bare ``.`` (from
-    # "", "." or "./") is the base directory itself, which callers ignore.
-    rel = _member_key(raw)
-    if rel != ".":
-        try:
-            safe_relpath(rel)
-        except ValueError:
-            raise unsafe from None
+    rel = contents_relpath(raw)
     entry = base_dir / rel
     if not _within(entry, archive_root):
         raise unsafe
@@ -149,6 +139,28 @@ def _resolve_contents_entry(base_dir: Path, archive_root: Path, raw: Any) -> Pat
     except (OSError, RuntimeError):
         raise unsafe
     return entry
+
+
+def contents_relpath(raw: object) -> str:
+    """The one rule for a ``contents`` entry's ``path``, shared by the reader
+    (:func:`_resolve_contents_entry`) and the writers' template check.
+
+    Normalize like a bundle member name (``./a`` and ``a//b`` as 0.4.1 read
+    them; ``a/`` is a directory entry), then validate with ``safe_relpath``.
+    The bare ``.`` (from ``""``, ``"."`` or ``"./"``) is the base directory
+    itself, which callers ignore. A non-string, absolute, ``..``-containing,
+    backslash or NUL path raises ``ValueError``.
+    """
+    unsafe = ValueError(f"unsafe contents path (must stay inside the archive): {raw!r}")
+    if not isinstance(raw, str):
+        raise unsafe
+    rel = _member_key(raw)
+    if rel != ".":
+        try:
+            safe_relpath(rel)
+        except ValueError:
+            raise unsafe from None
+    return rel
 
 
 def _require_inside(path: Path, archive_root: Path) -> None:
@@ -436,8 +448,9 @@ def _check_container_dir(raw: object) -> PurePosixPath:
 
 def _check_contents_template(contents: object, where: str) -> None:
     """A ``contents`` template is a list (or None) whose entries' ``path``,
-    where present, is a string; anything else would be written back as a
-    README the next import refuses."""
+    where present, passes the reader's rule (:func:`contents_relpath`);
+    anything else would be written back as a README the next import
+    refuses."""
     if contents is None:
         return
     if not isinstance(contents, list):
@@ -446,10 +459,10 @@ def _check_contents_template(contents: object, where: str) -> None:
         )
     for item in contents:
         if isinstance(item, dict) and "path" in item:
-            if not isinstance(item["path"], str):
-                raise ValueError(
-                    f"{where} contents entry has a non-string path: {item['path']!r}"
-                )
+            try:
+                contents_relpath(item["path"])
+            except ValueError as e:
+                raise ValueError(f"{where}: {e}") from None
 
 
 def check_media_path(raw: object) -> PurePosixPath:

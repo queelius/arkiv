@@ -881,3 +881,26 @@ def test_generated_container_readme_is_one_rule(tmp_path):
     assert (exported / "c" / "schema.yaml").read_bytes() == (
         out / "c" / "schema.yaml"
     ).read_bytes()
+
+
+def test_export_refuses_a_stored_contents_path_its_reader_refuses(tmp_path):
+    # Final review F5: a crafted stored README listing ../../etc/passwd used
+    # to export, giving an archive the next convert refuses.
+    src = tmp_path / "src"
+    write_archive(
+        src, {"n": [{"content": "x"}]}, name="A", description="d", generator="g"
+    )
+    db_path = to_db(src, tmp_path / "a.db")
+    conn = sqlite3.connect(str(db_path))
+    (fm,) = conn.execute(
+        "SELECT value FROM _metadata WHERE key = 'readme_frontmatter'"
+    ).fetchone()
+    fm = fm.replace("contents:\n", "contents:\n- path: ../../etc/passwd\n", 1)
+    conn.execute(
+        "UPDATE _metadata SET value = ? WHERE key = 'readme_frontmatter'", (fm,)
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="unsafe contents path"):
+        export(db_path, tmp_path / "out")
+    assert not (tmp_path / "out").exists()

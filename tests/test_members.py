@@ -561,3 +561,28 @@ def test_one_media_path_rule(tmp_path, key, message):
     conn.close()
     with pytest.raises(ValueError, match="unsafe asset path"):
         Database(db_path, read_only=True).export(tmp_path / "out")
+
+
+@pytest.mark.parametrize(
+    "bad", ["../x", "../../etc/passwd", "/etc/passwd", "a\\b", "x/../y"]
+)
+def test_contents_template_paths_follow_the_reader_rule(tmp_path, bad):
+    # Final review F5: export must not write a README its own reader
+    # refuses, in the root README or in a container's.
+    with pytest.raises(ValueError, match="unsafe contents path"):
+        build(tmp_path, collections=[], contents=[{"path": bad}])
+    with pytest.raises(ValueError, match="unsafe contents path"):
+        build(
+            tmp_path,
+            collections=[CollectionSpec("a", "sub/a.jsonl", recs("x"))],
+            containers={"sub": Readme({"contents": [{"path": bad}]}, "")},
+        )
+
+
+@pytest.mark.parametrize("ok", ["./notes.pdf", "notes.pdf", "docs/a.txt", "", "."])
+def test_contents_template_keeps_paths_the_reader_accepts(tmp_path, ok):
+    # Ruling 2: ``./notes.pdf`` normalizes like a bundle member name; the
+    # bare ``.`` is the base directory, which readers ignore.
+    built = build(tmp_path, collections=[], contents=[{"path": ok}])
+    fm, _ = split_frontmatter(member_text(built.members, "README.md"))
+    assert {"path": ok} in yaml.safe_load(fm)["contents"]
