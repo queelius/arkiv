@@ -38,7 +38,7 @@ class SchemaEntry:
     values: Optional[List[Any]] = None
     example: Optional[Any] = None
     description: Optional[str] = None
-    # Curated notes on individual values, keyed by ``str(value)``. A ``None``
+    # Curated notes on individual values, keyed by ``value_key(value)``. A ``None``
     # text is a value that is named but not yet described (what a 0.2
     # ``values`` list migrates to); it is kept in memory, not rendered.
     value_descriptions: Optional[Dict[str, Optional[str]]] = None
@@ -81,14 +81,30 @@ class CollectionSchema:
     fields: Dict[str, FieldEntry] = field(default_factory=dict)
 
 
+def value_key(value: Any) -> str:
+    """The one name of a scalar value (ruling 21): a string is itself, and
+    anything else is its JSON text (``true``, ``1``, ``2.5``, ``null``).
+    It names a value in ``value_descriptions`` and identifies it in
+    discovery, so ``1``, ``1.0`` and ``true`` stay distinct."""
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+# Discovered values sort by JSON type rank, then by name (ruling 21).
+_VALUE_RANK = {"boolean": 0, "number": 1, "string": 2}
+
+
+def _value_order(value: Any) -> Tuple[int, str]:
+    return (_VALUE_RANK[_json_type(value)], value_key(value))
+
+
 def _normalize_value_descriptions(
     value: Optional[Mapping[Any, Optional[str]]],
 ) -> Optional[Dict[str, Optional[str]]]:
-    """Stringify the keys (a value is named by ``str(value)``); an empty
-    mapping is the same as none."""
+    """Name each key with :func:`value_key`; an empty mapping is the same as
+    none."""
     if not value:
         return None
-    return {str(k): v for k, v in value.items()}
+    return {value_key(k): v for k, v in value.items()}
 
 
 def _has_text(value: Any) -> bool:
@@ -155,7 +171,8 @@ class SchemaAccumulator:
         self._field_counts = {name: 0 for name in _STRING_FIELDS}
         self._key_counts: Dict[str, int] = {}
         self._key_types: Dict[str, str] = {}
-        self._key_values: Dict[str, Optional[set]] = {}
+        # Distinct scalar values by value_key, or None once untracked.
+        self._key_values: Dict[str, Optional[Dict[str, Any]]] = {}
         self._key_example: Dict[str, Any] = {}
 
     def add(self, record: Record) -> None:
@@ -183,24 +200,24 @@ class SchemaAccumulator:
 
             # Track enumerable values; set to None for non-scalar types
             if key not in self._key_values:
-                self._key_values[key] = set()
+                self._key_values[key] = {}
             values = self._key_values[key]
             if values is None:
                 continue
             if isinstance(value, (str, int, float, bool)):
-                values.add(value)
+                values.setdefault(value_key(value), value)
+                if len(values) > MAX_ENUM_VALUES:
+                    self._key_values[key] = None
             else:
                 self._key_values[key] = None
 
     def result(self) -> CollectionSchema:
         keys = {}
         for key, count in self._key_counts.items():
-            values_set = self._key_values.get(key)
-            if values_set is not None and len(values_set) <= MAX_ENUM_VALUES:
-                if all(isinstance(v, str) for v in values_set):
-                    values = sorted(str(v) for v in values_set)
-                else:
-                    values = list(values_set)
+            tracked = self._key_values.get(key)
+            if tracked is not None:
+                # Same bytes in every process: no set or hash order (ruling 21).
+                values = sorted(tracked.values(), key=_value_order)
                 keys[key] = SchemaEntry(
                     type=self._key_types[key], count=count, values=values
                 )
@@ -317,7 +334,7 @@ def _curated_entry(key_data: Dict[str, Any]) -> SchemaEntry:
     descriptions = _normalize_value_descriptions(fields["value_descriptions"]) or {}
     for value in fields["values"] or []:
         if _is_scalar(value):
-            descriptions.setdefault(str(value), None)
+            descriptions.setdefault(value_key(value), None)
     fields["value_descriptions"] = descriptions
     return SchemaEntry(**fields)
 

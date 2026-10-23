@@ -800,3 +800,104 @@ def test_render_schema_yaml_fields_in_record_field_order():
     )
     data = yaml.safe_load(render_schema_yaml({"c": schema}))
     assert list(data["c"]["fields"]) == ["mimetype", "timestamp"]
+
+
+class TestValueIdentity:
+    """Ruling 21: a value's identity and order are its JSON text."""
+
+    def _values(self, *values):
+        acc = SchemaAccumulator()
+        for v in values:
+            acc._add_metadata({"k": v})
+        return acc.result().metadata_keys["k"].values
+
+    def test_one_true_and_one_point_oh_stay_distinct(self):
+        values = self._values(1, 1.0, True, 1)
+        assert len(values) == 3
+        assert [json.dumps(v) for v in values] == ["true", "1", "1.0"]
+
+    def test_order_is_boolean_number_string_then_json_text(self):
+        values = self._values("beta", 10, False, "alpha", 2.5, True, 2)
+        assert values == [False, True, 10, 2, 2.5, "alpha", "beta"]
+
+    def test_all_string_order_unchanged(self):
+        # Code point order on the string itself, exactly as before.
+        assert self._values("b", "B", "a", "é", "a b") == [
+            "B",
+            "a",
+            "a b",
+            "b",
+            "é",
+        ]
+
+    def test_cardinality_counts_distinct_json_values(self):
+        # 0..9 and 0.0..9.0 are 20 distinct values; one more is too many.
+        twenty = list(range(10)) + [float(i) for i in range(10)]
+        assert len(self._values(*twenty)) == 20
+        acc = SchemaAccumulator()
+        for v in twenty + [True]:
+            acc._add_metadata({"k": v})
+        entry = acc.result().metadata_keys["k"]
+        assert entry.values is None
+        assert entry.example == 0
+
+    def test_value_description_keys_are_json_text(self, tmp_path):
+        path = tmp_path / "schema.yaml"
+        path.write_text(
+            "c:\n  metadata_keys:\n    k:\n"
+            "      value_descriptions: {true: Yes., false: No., null: None., x: X.}\n"
+        )
+        key = load_schema_yaml(path)["c"].metadata_keys["k"]
+        assert key.value_descriptions == {
+            "true": "Yes.",
+            "false": "No.",
+            "null": "None.",
+            "x": "X.",
+        }
+        # The rendered file reads back to the same keys.
+        out = tmp_path / "out.yaml"
+        save_schema_yaml({"c": CollectionSchema(metadata_keys={"k": key})}, out)
+        again = load_schema_yaml(out)["c"].metadata_keys["k"]
+        assert again.value_descriptions == key.value_descriptions
+
+    def test_v02_values_migrate_with_json_text_keys(self, tmp_path):
+        path = tmp_path / "schema.yaml"
+        path.write_text(
+            "c:\n  metadata_keys:\n    k:\n      values: [true, 1, 2.5, x]\n"
+        )
+        key = load_schema_yaml(path)["c"].metadata_keys["k"]
+        assert key.value_descriptions == {
+            "true": None,
+            "1": None,
+            "2.5": None,
+            "x": None,
+        }
+
+
+_MIXED_SCRIPT = """
+import sys
+from arkiv import write_archive
+records = [{"metadata": {"k": v}} for v in
+           ["alpha", 1, "beta", 2.5, True, "gamma", 0, False, "delta", 1.0]]
+write_archive(sys.argv[1], {"c": records}, name="n", description="d",
+              generator="g", datetime="2026-10-23T00:00:00Z")
+"""
+
+
+def test_mixed_values_byte_identical_across_hash_seeds(tmp_path):
+    """Ruling 21: schema.yaml bytes do not depend on PYTHONHASHSEED."""
+    import os
+    import subprocess
+    import sys
+
+    outputs = set()
+    for seed in ("0", "1", "2", "3", "4", "5"):
+        out = tmp_path / f"seed{seed}"
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        subprocess.run(
+            [sys.executable, "-c", _MIXED_SCRIPT, str(out)], env=env, check=True
+        )
+        outputs.add((out / "schema.yaml").read_bytes())
+    assert len(outputs) == 1
+    values = yaml.safe_load(outputs.pop())["c"]["metadata_keys"]["k"]["values"]
+    assert values == [False, True, 0, 1, 1.0, 2.5, "alpha", "beta", "delta", "gamma"]

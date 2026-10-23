@@ -328,7 +328,7 @@ class Database:
             self.conn.execute("ALTER TABLE _schema ADD COLUMN example TEXT")
             self.conn.commit()
         # Migration: _schema.value_descriptions holds a key's curated notes on
-        # individual values (JSON, keyed by str(value)).
+        # individual values (JSON, keyed by schema.value_key).
         if not self._has_column("_schema", "value_descriptions"):
             self.conn.execute("ALTER TABLE _schema ADD COLUMN value_descriptions TEXT")
             self.conn.commit()

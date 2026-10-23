@@ -437,7 +437,7 @@ def cmd_detect(args):
     schema_checks = []
     schema_yaml_path = input_path.parent / "schema.yaml"
     if schema_yaml_path.is_file():
-        from .schema import discover_schema, load_schema_yaml
+        from .schema import discover_schema, load_schema_yaml, value_key
 
         curated = load_schema_yaml(schema_yaml_path)
         collection = input_path.stem
@@ -467,8 +467,8 @@ def cmd_detect(args):
                     )
 
                 if curated_entry.values and key in auto_schema and auto_schema[key].values:
-                    missing_vals = set(str(v) for v in curated_entry.values) - set(
-                        str(v) for v in auto_schema[key].values
+                    missing_vals = set(map(value_key, curated_entry.values)) - set(
+                        map(value_key, auto_schema[key].values)
                     )
                     if missing_vals:
                         schema_checks.append(

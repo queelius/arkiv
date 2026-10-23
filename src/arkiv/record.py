@@ -37,11 +37,13 @@ def canonical_timestamp(ts: Any) -> Optional[str]:
             return None
     else:
         return None
-    # Fraction: a "." at position 19 followed by 1+ ASCII digits.
+    # Fraction: a "." at position 19 followed by 1 to 9 ASCII digits.
     fmt = "%Y-%m-%dT%H:%M:%S"
     if len(body) > 19:
         frac = body[20:]
-        if body[19] != "." or not frac or not frac.isascii() or not frac.isdigit():
+        if body[19] != "." or not 1 <= len(frac) <= 9:
+            return None
+        if not frac.isascii() or not frac.isdigit():
             return None
         body = body[:20] + frac[:6]
         fmt += ".%f"
