@@ -42,7 +42,10 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
   files) and `uri_scheme`.
 - Re-export into an existing directory: stale collection files are
   deleted and `media/` is pruned to the new set; `site/`,
-  `FIXITY.sha256`, listed and unlisted user files survive.
+  `FIXITY.sha256`, listed and unlisted user files survive. Only a
+  directory whose README frontmatter has a `contents` key is an existing
+  archive; a hand-written README is not, and nothing next to it is
+  pruned.
 - `media/` guidance points at longecho's durable list instead of copying
   it, and recommends at most two levels (`media/<kind>/<file>`).
 - SPEC 4.4 states the arkiv/longecho contract, items 1 to 8.
@@ -160,6 +163,30 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
   curated description no longer wipes a real one.
 - C9: re-export into an existing directory removes the JSONL files of
   collections that no longer exist.
+- Export never deletes a file the database did not know about: before any
+  deletion (a collection file, a media file, an emptied container's
+  README.md and schema.yaml) it checks the stored source fingerprint, so a
+  collection listed by hand after the last convert survives.
+- A removed `media/viewer.db` (or any `.db`/`.sqlite` under `media/`) is
+  pruned on re-export; it used to survive and come back on the next
+  convert.
+- `write_archive` refuses a `name`, `description`, or `generator` that is
+  not a non-empty string (and a multi-line `name` or `generator`), a
+  `Collection.fields` key that is not a known string field, and a
+  non-string `Collection.description` or `uri`, before any record is read.
+  It accepts any `Mapping` as a record, and a key JSON cannot hold is a
+  `ValueError` naming the record.
+- Export refuses a stored `contents` entry its own reader would refuse
+  (`../x`, an absolute path, a backslash), in the root and container
+  READMEs.
+- `schema.yaml` is a fixed point for NaN and infinite values: discovery
+  describes the string the JSONL holds.
+- An unreadable old `schema.yaml` no longer blocks the re-export that
+  replaces it.
+- README schema tables name values as `schema.yaml` does (`true`, `null`),
+  not as Python prints them.
+- The MCP manifest describes a 0.4 database's collections as export does:
+  a listed `notes.pdf` no longer hides `notes.jsonl`'s description.
 - C10: the same collection listed twice in `contents` is an error, not
   counted twice.
 - D7: a collection at `sub/data.jsonl` keeps its path and description
@@ -190,6 +217,25 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
 - **`status` may report drift once** on a directory holding
   `FIXITY.sha256` or `site/`, against a fingerprint stored by 0.4.1.
   Convert again to record a new one.
+- **Export over an existing directory now deletes files.** In 0.4 it was
+  additive. Stale collection files, media files not in the database, and
+  the README.md and schema.yaml of a container left empty are deleted.
+  Before deleting anything, export checks that the directory matches the
+  fingerprint the database stored for it; if it does not (or none is
+  stored), it refuses and names the files. Convert the directory into the
+  database first, or remove the files.
+- **Exporting a 0.4 database over an existing directory may need a
+  rebuild.** A 0.4 database has no stored layout, so under the default
+  layout an export that would move or delete anything (for example,
+  flattening `mail/email.jsonl` and deleting `mail/README.md`) is refused.
+  Rebuild it with `arkiv convert DIR`, or choose `--flat` or `--nested`
+  (the fingerprint check still applies). Exporting into a new directory
+  is unaffected.
+- **Pruning requires an arkiv README.** Writing into a directory whose
+  README.md has no `contents` key (a hand-written one) deletes nothing.
+- **`write_archive` checks its arguments.** `name`, `description`, and
+  `generator` must be non-empty strings; a typo in `Collection.fields` is
+  an error rather than silently dropped.
 - **Writers refuse `media`, `site`, and case-colliding collection
   names.** Such a 0.2 archive still imports (with a warning) but exports
   only after the collection is renamed.
