@@ -130,37 +130,79 @@ def test_merge_contents_preserves_entries():
         {"path": "notes.pdf", "description": "user notes"},
         {"path": "a.jsonl", "description": "old", "extra": 1},
         {"path": "gone.jsonl"},
-        {"path": "sub/"},
+        {"path": "sub/", "description": "root text"},
         "a bare string",
     ]
     colls = [{"path": "a.jsonl"}, {"path": "new.jsonl", "description": "n"}]
     conts = [{"path": "sub/", "description": "d"}]
-    out = merge_contents(tmpl, colls, conts, forced=False)
+    out = merge_contents(tmpl, colls, conts, forced=False, dirs_are_containers=True)
     assert out[0] == {"path": "notes.pdf", "description": "user notes"}
     assert out[1] == {"path": "a.jsonl", "extra": 1}
     assert {"path": "gone.jsonl"} not in out
-    assert out[2] == {"path": "sub/", "description": "d"}
+    # A kept container entry is the user's: verbatim, its description too.
+    assert out[2] == {"path": "sub/", "description": "root text"}
     assert out[3] == "a bare string"
     assert out[4:] == [{"path": "new.jsonl", "description": "n"}]
-    forced = merge_contents(tmpl, colls, [], forced=True)
+    forced = merge_contents(tmpl, colls, [], forced=True, dirs_are_containers=True)
     assert forced == [tmpl[0], "a bare string"] + colls
 
 
 def test_merge_contents_without_template_lists_in_order():
     colls = [{"path": "a.jsonl"}, {"path": "b.jsonl"}]
-    assert merge_contents(None, colls, [{"path": "s/"}], forced=False) == colls + [
-        {"path": "s/"}
-    ]
+    out = merge_contents(
+        None, colls, [{"path": "s/"}], forced=False, dirs_are_containers=True
+    )
+    assert out == colls + [{"path": "s/"}]
 
 
 def test_merge_contents_keeps_slashless_container_in_place():
     out = merge_contents(
         [{"path": "sub", "x": 1}, {"path": "a.jsonl"}],
         [{"path": "a.jsonl"}],
-        [{"path": "sub/"}],
+        [{"path": "sub/", "description": "from the container README"}],
         forced=False,
+        dirs_are_containers=True,
     )
-    assert out == [{"path": "sub/", "x": 1}, {"path": "a.jsonl"}]
+    assert out == [{"path": "sub", "x": 1}, {"path": "a.jsonl"}]
+
+
+def test_merge_contents_root_drops_gone_container():
+    tmpl = [{"path": "old/"}, {"path": "a.jsonl"}, {"path": "plain"}]
+    out = merge_contents(
+        tmpl, [{"path": "a.jsonl"}], [], forced=False, dirs_are_containers=True
+    )
+    # "plain" names no container and has no slash: not recognizably a dir.
+    assert out == [{"path": "a.jsonl"}, {"path": "plain"}]
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_merge_contents_container_readme_keeps_dir_entries(forced):
+    tmpl = [{"path": "deep/", "description": "d"}, {"path": "b.jsonl"}]
+    out = merge_contents(
+        tmpl, [{"path": "b.jsonl"}], [], forced=forced, dirs_are_containers=False
+    )
+    assert out[0] == {"path": "deep/", "description": "d"}
+    assert out[1:] == [{"path": "b.jsonl"}]
+
+
+def test_merge_contents_forced_root_drops_listed_containers():
+    tmpl = [{"path": "sub"}, {"path": "keep.pdf"}]
+    out = merge_contents(
+        tmpl, [], [{"path": "sub/"}], forced=True, dirs_are_containers=True
+    )
+    assert out == [{"path": "keep.pdf"}, {"path": "sub/"}]
+
+
+def test_container_readme_keeps_deeper_dir_entry(tmp_path):
+    built = build(
+        tmp_path,
+        collections=[CollectionSpec("b", "sub/b.jsonl", recs("y"))],
+        containers={
+            "sub": Readme({"contents": [{"path": "deep/"}, {"path": "b.jsonl"}]}, "")
+        },
+    )
+    contents = frontmatter(built.members, "sub/README.md")["contents"]
+    assert contents == [{"path": "deep/"}, {"path": "b.jsonl"}]
 
 
 def test_template_contents_round_through_build(tmp_path):
@@ -320,6 +362,25 @@ def test_stale_paths(tmp_path):
     stale = stale_paths(target, {"a.jsonl": b"", "media/x.png": b""})
     assert sorted(stale.files) == ["b.jsonl", "media/old/y.png"]
     assert stale.containers == []
+
+
+def test_stale_paths_folds_case_and_normalization(tmp_path):
+    """On APFS or NTFS the old name *is* the file just written: never stale."""
+    target = tmp_path / "arch"
+    write(target / "README.md", "---\ncontents:\n- path: Books.jsonl\n---\n")
+    write(target / "Books.jsonl", "{}\n")
+    write(target / "media/IMG.png")
+    write(target / "media/cafe\u0301.png")  # NFD
+    new = {"books.jsonl": b"", "media/img.png": b"", "media/caf\u00e9.png": b""}
+    assert stale_paths(target, new).files == []
+
+
+def test_stale_paths_folds_container_dirs(tmp_path):
+    target = tmp_path / "arch"
+    write(target / "README.md", "---\ncontents:\n- path: Sub/\n---\n")
+    write(target / "Sub/b.jsonl", "{}\n")
+    stale = stale_paths(target, {"sub/b.jsonl": b"{}\n"})
+    assert stale == StalePaths(files=[], containers=[])
 
 
 def test_stale_paths_without_readme_is_empty(tmp_path):

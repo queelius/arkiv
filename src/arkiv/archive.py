@@ -464,6 +464,7 @@ def merge_contents(
     container_entries: List[Dict[str, Any]],
     *,
     forced: bool,
+    dirs_are_containers: bool,
 ) -> List[Any]:
     """A README's ``contents``: the template merged with what is written
     (decision 5; the one merge, for root and container READMEs alike).
@@ -473,16 +474,24 @@ def merge_contents(
     each in collection order. Template entries keep their position:
 
     - a ``.jsonl`` entry is regenerated from the collection of the same name
-      (its other keys kept) or dropped if that collection is not listed here;
-    - a directory entry naming a listed container (with or without the
-      trailing ``/``) is regenerated the same way;
+      (its other keys kept, a description the new entry lacks removed), or
+      dropped if that collection is not listed here;
+    - with ``dirs_are_containers`` (the root README, where every directory
+      entry is a container, spec section 4), a directory entry is one ending
+      in ``/`` or naming a listed container. One naming a listed container
+      is kept verbatim (its description is the user's); any other is a
+      container that is gone, and is dropped. An entry without the slash
+      that names no listed container cannot be told from a file, and is
+      kept verbatim;
+    - without it (a container README, where containers nest one level),
+      directory entries are informational and kept verbatim, forced layout
+      or not;
     - every other entry is kept verbatim.
 
-    Under a forced layout the template's ``.jsonl`` entries and container
-    entries are dropped, including any entry ending in ``/`` (every directory
-    entry of a stored root README is a container), and only its other
-    entries are kept. Collections, then containers, not yet placed are
-    appended in the order given.
+    Under a forced layout the template's ``.jsonl`` entries and, with
+    ``dirs_are_containers``, its directory entries are dropped, and only its
+    other entries are kept. Collections, then containers, not yet placed
+    are appended in the order given.
     """
     if template is not None and not isinstance(template, list):
         raise ValueError(
@@ -503,9 +512,9 @@ def merge_contents(
                     out.append(_merged(item, collections[name]))
                     placed.add(name)
                 continue
-            if key in containers or (forced and path.endswith("/")):
-                if not forced and key not in placed_dirs:
-                    out.append(_merged(item, containers[key]))
+            if dirs_are_containers and (key in containers or path.endswith("/")):
+                if not forced and key in containers and key not in placed_dirs:
+                    out.append(item)
                     placed_dirs.add(key)
                 continue
         out.append(item)
@@ -631,6 +640,7 @@ def build_members(spec: ArchiveSpec, stage_dir: Path) -> BuiltArchive:
         ],
         [_container_entry(d, spec.containers[d]) for d in container_dirs],
         forced=spec.forced_layout,
+        dirs_are_containers=True,
     )
     root = Readme(
         _stamped(spec.frontmatter, root_contents),
@@ -658,6 +668,7 @@ def build_members(spec: ArchiveSpec, stage_dir: Path) -> BuiltArchive:
             ],
             [],
             forced=spec.forced_layout,
+            dirs_are_containers=False,
         )
         readme = Readme(
             _stamped(frontmatter, contents),
@@ -715,16 +726,22 @@ def stale_paths(target: Path, members: Mapping[str, Member]) -> StalePaths:
             f"the existing archive at {target} cannot be read to re-export "
             f"over it: {e}"
         ) from e
+    # Compared under ``_collision_key``: on a case- or normalization-
+    # insensitive filesystem (APFS, NTFS) ``Books.jsonl`` *is* the
+    # ``books.jsonl`` just written, and deleting it would delete the new file.
     new = {_member_key(n) for n in members}
-    files = [c.path for c in layout.collections if c.path not in new]
+    new_keys = {_collision_key(n) for n in new}
+    files = [
+        c.path for c in layout.collections if _collision_key(c.path) not in new_keys
+    ]
     media = target / _MEDIA_TOP
     if media.is_dir() and not media.is_symlink() and _within(media, target):
         for rel, _ in iter_source_files(media):
             name = f"{_MEDIA_TOP}/{rel}"
-            if name not in new:
+            if _collision_key(name) not in new_keys:
                 files.append(name)
-    used = _member_dirs(new)
-    containers = [d for d in layout.containers if d not in used]
+    used = {_collision_key(d) for d in _member_dirs(new)}
+    containers = [d for d in layout.containers if _collision_key(d) not in used]
     return StalePaths(files=list(dict.fromkeys(files)), containers=containers)
 
 
