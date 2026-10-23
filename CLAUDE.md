@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What arkiv Is
 
-Universal personal data format with two interconvertible forms (directory and database) plus an MCP server.
+Universal personal data format: a directory form, a database form derived from it, a producer library, and an MCP server.
 
-- **Directory form** is README.md + schema.yaml + *.jsonl (human-readable, portable, git-friendly)
-- **Database form** is a single SQLite file (queryable, efficient, JSON1 extension)
-- **Bundle form** is the directory packed as `.zip` or `.tar.gz`: a shipping container, not a working format. `arkiv convert` auto-detects and transparently packs or unpacks bundles through a tempdir. `arkiv query` and `arkiv mcp` reject bundles with a clear error (unpack first).
-- The directory and database forms are isomorphic peers. In normal use they stay in sync via `arkiv convert`. If they diverge, the directory form is authoritative.
+- **Directory form** is README.md + schema.yaml + *.jsonl + `media/` (human-readable, portable, git-friendly). It is the archive, and it is authoritative on divergence.
+- **Database form** is a single SQLite file (queryable, efficient, JSON1 extension). It is a derived, regenerable view of the directory form; `arkiv convert` goes either way, losslessly. The one exception is `arkiv mcp --writable`: `write_record` writes exist only in the database until exported, and nothing may rebuild over them.
+- **Bundles** (`.zip`, `.tar.gz`) are the directory form packed for transport, not a third form (see `docs/PHILOSOPHY.md`). `arkiv convert` reads and writes them directly. `arkiv query` and `arkiv mcp` reject bundles with a clear error (unpack first).
+- **Producer library**: `write_archive()` writes a complete, longecho-compliant archive in one call. Every `*-memex` exporter is meant to use it instead of assembling README and `schema.yaml` by hand.
 - **MCP server** exposes 3 read-only tools by default (`get_manifest`, `get_schema`, `sql_query`), plus `write_record` when started with `--writable`
 
 ## What arkiv Is NOT
@@ -17,6 +17,7 @@ Universal personal data format with two interconvertible forms (directory and da
 - Not a database -- it's a format with tooling
 - Not specific to personas -- longshade is one consumer, but arkiv is general-purpose
 - Not a replacement for SQL databases -- it's an interchange format that converts between directory and SQLite forms
+- Not a validator: `schema.yaml` is a data dictionary, never validation. Bad entries are dropped or skipped with a warning, never rejected.
 
 ## Development Commands
 
@@ -35,194 +36,160 @@ CLI is invoked as `python -m arkiv.cli` (or `arkiv` if installed). Tests use `su
 
 Coverage: most CLI tests run `arkiv.cli` in a subprocess, so `.coveragerc` sets `patch = subprocess` and `parallel = true` (coverage 7.10 or newer, pinned in the `dev` extra). Each process writes its own `.coverage.*` file and pytest-cov combines them; without this `cli.py` reads as roughly 14%.
 
+The `dev` extra includes `longecho>=0.6.0` (Python 3.9+ only; a test-only dependency, never imported under `src/`). `tests/test_compliance.py` asserts that `Database.export()` and `write_archive`, flat and nested, pass `longecho.check_compliance` with no warnings, and that every type in `RECOMMENDED_MEDIA_MIMETYPES` passes `longecho.formats.is_durable_mimetype`. Those tests skip on 3.8. `tests/producers.py` holds one fixture per memex exporter shape.
+
+New and changed code is black-clean at line length 88. The repo as a whole is not black-clean; do not reformat untouched code.
+
+### CI
+
+`.github/workflows/ci.yml` runs `pytest -q` on Python 3.8, 3.10, and 3.12 on every push and pull request, and `black --check` on the `.py` files a pull request adds or modifies. There is no release workflow; publishing is manual.
+
 ## Architecture
 
 ### Data Flow
 
-The directory and database forms are isomorphic peers; `arkiv convert`
-goes either direction:
-
 ```
-README.md + schema.yaml + *.jsonl   ←→   SQLite database
-   (archive directory form)               (records, _schema, _metadata tables)
+README.md + schema.yaml + *.jsonl + media/   ──arkiv convert──▶   SQLite database
+   (archive directory form, authoritative)   ◀──arkiv convert──   (records, _schema, _collections,
+                                                                    _readmes, _metadata, _assets)
 ```
 
-`arkiv convert` auto-detects direction from the input type. Producing a
-database goes through `build_database()` (a directory or `README.md`
-source; see Database below), which builds from scratch via
-`Database.import_directory()` / `import_readme()`; a bare `.jsonl` input
-still uses `Database.import_jsonl()`. Producing a directory uses
-`Database.export()`. Both directions are lossless. The directory form is
-authoritative on divergence (see `docs/PHILOSOPHY.md`).
+`arkiv convert` auto-detects direction from the input type. Producing a database goes through `build_database()`, which builds from scratch via `Database.import_directory()` / `import_readme()` (both `import_layout(discover_layout(...))` plus `import_assets()`); a bare `.jsonl` input still uses `Database.import_jsonl()`. Producing a directory or bundle uses `Database.export()`, which goes through the same `archive.write_spec()` / `build_members()` pipeline as `write_archive()`, so the same data gives the same bytes. Both directions are lossless, nested layouts and container READMEs included.
 
 ### Record Model (`record.py`)
 
-All fields optional: `mimetype`, `uri`, `content`, `timestamp`, `metadata`. Unknown fields on input are merged into `metadata`, but an explicit `metadata` object wins over a colliding top-level field (the structured value is not clobbered). `KNOWN_FIELDS` is derived from the `Record` dataclass. Parsing is permissive: a known field with the wrong type (a non-object `metadata`, or a non-string `mimetype`/`uri`/`content`/`timestamp`) is moved into `metadata` under its own name and the record field stays `None`; `null` equals absent. `Record.to_json()` writes non-finite floats as the strings `"nan"`/`"inf"` (`_json_safe`, `allow_nan=False`) so output is strict JSON. `parse_jsonl` ignores a leading UTF-8 BOM. `normalize_timestamp()` converts zoned timestamps to canonical UTC (see Database).
+All fields optional: `mimetype`, `uri`, `content`, `timestamp`, `metadata`. Unknown fields on input are merged into `metadata`, but an explicit `metadata` object wins over a colliding top-level field (the structured value is not clobbered). `KNOWN_FIELDS` is derived from the `Record` dataclass. Parsing is permissive: a known field with the wrong type (a non-object `metadata`, or a non-string `mimetype`/`uri`/`content`/`timestamp`) is moved into `metadata` under its own name and the record field stays `None`; `null` equals absent. `Record.to_json()` writes non-finite floats as the strings `"nan"`/`"inf"` (`_json_safe`, `allow_nan=False`) so output is strict JSON; it is the one record serializer. `parse_jsonl` ignores a leading UTF-8 BOM.
+
+Timestamps (SPEC 1.1): `canonical_timestamp()` parses the zoned grammar (RFC 3339, plus a space for `T`, 1 to 9 fraction digits cut to 6, lowercase `z`) with `strptime`, never `fromisoformat`, and renders `YYYY-MM-DDTHH:MM:SS.ffffffZ` by explicit field formatting, so the accepted set and the output are the same on every Python. `normalize_timestamp()` returns `(canonical, original_if_changed)`. Naive, date-only, ISO-basic, and `+0500` inputs are not zoned and pass through unchanged.
+
+### Archive (`archive.py`)
+
+Every directory-form rule shared by readers and writers. Must not import `database.py` (the database builds on it). No SQLite here.
+
+- **Collection names:** `validate_collection_name()` is the one name rule (non-empty, no separators, no leading dot, not OS-reserved). Writers call `check_writer_names()` (refuses reserved `media`/`site` and names equal under `bundle._collision_key`, NFC plus casefold); readers call `warn_reader_names()` (the same checks as `ArkivWarning`s).
+- **Collection rule:** `discover_layout(root, readme=None) -> ArchiveLayout` is the one definition of what a collection is (SPEC 1.2). A `contents` key in the root README is authoritative (`.jsonl` file entries are collections in listed order, directory entries are containers expanded in place, `contents: []` means none); with no `contents` key, or no README, every root `*.jsonl` is a collection in name order. A container's README lists its `.jsonl` files by the same rule; without one (or without `contents`) it scans its own root. Containers nest one level; a directory entry inside a container README warns and is not imported. Other entries (`notes.pdf`, `.jsonl.gz`, missing paths) are informational. The same name twice is a `ValueError` (C10). `contents` entries come from untrusted frontmatter: `_resolve_contents_entry()` normalizes like a bundle member name, then validates with `bundle.safe_relpath` and refuses anything that resolves outside the archive; `_require_inside()` does the same for README and `schema.yaml` files. An unrecognized `arkiv_format` warns and is read as 0.3.
+- **Member builder:** `build_members(ArchiveSpec, stage_dir) -> BuiltArchive` is the one member builder, shared by `write_archive()` and `Database.export()`. It validates everything first (names, collection paths per decision 14, container dirs, media keys, member names), then streams each collection's records once into `stage_dir` while `SchemaAccumulator` discovers its schema, and renders the root and container READMEs (`merge_contents()` regenerates `contents`, keeping non-collection entries in place; `_stamped()` sets `arkiv_format`, `contents`, `arkiv_writer`) and the canonical `schema.yaml` files.
+- **Pruning:** `stale_paths()` / `write_directory()` implement re-export into an existing directory (SPEC 1.2, "Files other tools add"). Only a target that already has `README.md` is pruned (decision 7): the previous layout's collection files no longer written are deleted, `media/` is pruned to exactly the new media set, and a container no longer written loses its README and `schema.yaml` only if nothing else is left in it. Every other file (`site/`, `FIXITY.sha256`, a listed `notes.pdf`) survives. Comparisons fold case and normalization; nothing is deleted through a symlink.
+- **Write pipeline:** `write_spec(path, spec, *, before_write=None)` is the one write pipeline: form by extension, build into a `.arkiv-stage-*` temp directory (inside the target directory, or beside a bundle; always removed), then `write_directory()` or `bundle.write_bundle()`. It creates missing parent directories (so bundle output does too) and removes any it created if the write fails. `before_write` gets the `StalePaths` before anything is written; `Database.export()` uses it for the media prune guard.
+- **Producer API:** `write_archive(path, collections, *, name, description, generator, readme_body=None, frontmatter=None, media=None, nested=False, datetime=None) -> ArchiveResult`, with `Collection(records, description, uri, fields, keys)`. Records are JSON-normalized (decision 10), then `parse_record`ed and streamed; frontmatter extras must be YAML-native (`yaml.safe_dump`) and may not reuse arkiv's own keys. `plain_paragraph()` is the README's plain-language opening. `RECOMMENDED_MEDIA_MIMETYPES` is the single list of media types the docs recommend; the compliance tests check it against longecho. `ARKIV_FORMAT = "0.3"`.
 
 ### Schema System (`schema.py`)
 
-Two-tier schema: auto-discovered from data and curated from `schema.yaml`.
+The canonical `schema.yaml` shape (SPEC 1.4): top level holds collections only; each has curated `description` and `uri`, live `record_count`, `fields` (known fields with live `count` and curated `description`), and `metadata_keys` (live `type`, `count`, `values`, `example`; curated `description`, `value_descriptions`).
 
-- `discover_schema()` scans JSONL and produces `Dict[str, SchemaEntry]` with type, count, values/example
-- `merge_schema(auto, curated)` combines them: **live fields** (type, count) from auto, **stable fields** (description, curated values) from curated. Keys in curated but not data preserved with `count=0`
-- `CollectionSchema` bundles `record_count` + `metadata_keys`
-- `load_schema_yaml()` / `save_schema_yaml()` handle YAML I/O. `load_schema_yaml()` raises `ValueError` on invalid YAML and drops wrongly typed fields as if absent (validators in `_CURATED_FIELDS`), so bad curated values never reach the database. `parse_readme()` also raises `ValueError` on invalid frontmatter YAML.
+- `SchemaAccumulator` is the one schema discovery: `add()` records one at a time, `result()` gives the live `CollectionSchema`. `discover_schema()` and `discover_schema_from_metadata()` wrap it.
+- `merge_collection(live, curated)` / `merge_schema(auto, curated)`: **live fields always come from the data and are never sticky** (`values` included, a deliberate 0.5.0 change); curated fields (descriptions, `uri`, `value_descriptions`) come from `schema.yaml`. A curated-only key (absent from the data) survives with `count: 0` only if it has a description or a `value_descriptions` entry with text (decision 11). `overlay_curated()` lays a container's curation over the root's, field by field.
+- `load_schema_yaml()` raises `ValueError` on invalid YAML, drops wrongly typed fields as if absent (validator tables `_CURATED_FIELDS`, `_COLLECTION_FIELDS`, `_FIELD_FIELDS`), skips a top-level entry that is not a collection with an `ArkivWarning` (so a 0.2 kind-keyed file warns three times and contributes nothing), and reads a 0.2 curated `values` list as `value_descriptions` keys with no text. `value_descriptions` keys are `str(value)`.
+- `render_schema_yaml()` is the pure renderer; `save_schema_yaml()` wraps it.
 
 ### Database (`database.py`)
 
+SQLite only; layout and member logic live in `archive.py`.
+
 SQLite tables:
-- `records` -- (id, collection, mimetype, uri, content, timestamp, timestamp_original, metadata JSON). `timestamp` is normalized to canonical UTC (`...Z`) on import via `normalize_timestamp()` (record.py) so lexicographic order equals chronological order and `--since`/`--until` are correct; `timestamp_original` holds the exact input when it differed (NULL otherwise) and `export()` writes it back (`COALESCE(timestamp_original, timestamp)`) so the directory form is lossless. A migration in `_ensure_tables` adds `timestamp_original` to pre-existing databases.
-- `_schema` -- (collection, key_path, type, count, sample_values, description, example). `sample_values` holds only enumerated `values` (JSON); `example` (JSON) holds a high-cardinality key's example (so an example is never written back as curated `values`), added to older databases by a migration in `_ensure_tables`. `_load_schema_entries()` is the one reader (selects NULL for `example` on an unmigrated read-only database).
-- `_metadata` -- (key TEXT PRIMARY KEY, value TEXT): stores README frontmatter + body as KV pairs
-- `_assets` -- (path TEXT PRIMARY KEY, content BLOB): the `media/` subtree stored as BLOBs, so the database form is a complete peer of the directory form (media survives a db roundtrip)
+- `records` -- (id, collection, mimetype, uri, content, timestamp, timestamp_original, metadata JSON). `timestamp` holds zoned inputs in canonical form (`...SS.ffffffZ`) so lexicographic order equals chronological order and `--since`/`--until` are correct; `timestamp_original` holds the exact input when it differed (NULL otherwise) and `export()` writes it back (`COALESCE(timestamp_original, timestamp)`) so the directory form is lossless. `_migrate_timestamps()` rewrites older databases into the canonical form once, on a writable open (marked by `_metadata['timestamp_form']`); a read-only open of an unmigrated database keeps the old `...Z` values.
+- `_schema` -- (collection, key_path, type, count, sample_values, description, example, value_descriptions). `sample_values` holds only enumerated `values` (JSON); `example` (JSON) a high-cardinality key's example; `value_descriptions` (JSON) the curated per-value notes. `_load_schema_entries()` is the one reader.
+- `_collections` -- (collection PRIMARY KEY, path, description, uri, fields JSON). The stored layout (`path` relative to the archive root, NULL when there is none) and curated collection metadata. Rowid order is the collection order (decision 4). `load_collections()` is the one reader.
+- `_readmes` -- (dir PRIMARY KEY, frontmatter YAML text, body). One row per container directory; both NULL means a container with no README (decision 2). `load_readmes()` is the one reader.
+- `_metadata` -- (key TEXT PRIMARY KEY, value TEXT): the root README (`readme_frontmatter` as YAML text, `readme_body`) plus bookkeeping (`source_fingerprint`, `source_signature`, `inserts_since_convert`, `timestamp_form`). `get_readme()` returns None when only bookkeeping keys are present.
+- `_assets` -- (path TEXT PRIMARY KEY, content BLOB): the `media/` subtree, so the database form holds everything the directory form does.
+
+Migrations in `_ensure_tables` add missing tables and columns on a writable open. Every reader tolerates their absence on a read-only open of a 0.4 database (missing parts read as absent).
 
 Key behaviors:
-- `import_jsonl()` uses **replace semantics** (deletes existing records for same collection before inserting)
-- `import_jsonl()` preserves existing schema descriptions across reimports via `_load_schema_descriptions()`
-- `import_directory()` imports a whole archive directory: `README.md` via `import_readme()` when present, else every root-level `*.jsonl` (sorted) plus `media/`; a directory with neither raises `ValueError`.
-- `import_readme()` parses README.md frontmatter, imports each JSONL from `contents` (resolves paths relative to README, so nested `collection/collection.jsonl` paths work), merges curated schema from sibling `schema.yaml`, and slurps the `media/` subtree into `_assets`. Two contents entries that resolve to the same collection name (the bare filename stem) raise a collision error rather than silently overwriting one another via replace semantics. `contents` entries come from untrusted frontmatter: `_resolve_contents_entry()` refuses non-string, absolute, `..`-containing, backslash, and NUL paths and anything that resolves outside the archive (even `..` that stays inside), and `_require_inside()` does the same for `schema.yaml`, nested README files, and the top-level `README.md` itself. `contents` itself must be a list (`_contents_entries()`; null is empty), and a `README.md` or `schema.yaml` that is not a regular file is ignored.
-- `import_assets()` stores `dir/media/**` bytes into `_assets` (replace semantics) by walking `iter_source_files()`, so symlinks and dot-prefixed files are never stored; called by `import_directory()` and `import_readme()`
-- `build_database(source, output, *, fingerprint)` is the one way to produce a database from a directory or `README.md` (used by `cmd_convert` for directory, README, and bundle inputs, and by `_resolve_db` for the auto-db). It calls `refuse_unexported_writes()`, then builds through `bundle._atomic_replace()` (into a dot-prefixed temp file beside the output, `os.replace`d over it only on success), so a failed build leaves the previous database untouched and no temp file behind. Nothing from the old database survives (removed collections, README text, schema descriptions are gone). The result keeps the replaced file's mode (a new file follows the umask), and a symlinked output has its target replaced and the link kept.
-- `refuse_unexported_writes(db_path)` is the guard: it raises `ValueError` naming the export command when the database holds writes made by `insert_record()` since the last export, and also refuses an existing SQLite file with no `records` table (not an arkiv database). A missing or zero-byte file, or a database from an older arkiv without the counter, counts as zero writes. A full db-to-directory export (no `--since`/`--until`, not a bundle) calls `store_source_fingerprint()` on the output directory, which clears the counter; if the source database is read-only, the export still succeeds and prints a warning that the guard stays set.
+- `import_layout(layout)` is the one import path, run as one transaction (a failed import changes nothing). Per collection, in layout order: records (streamed through `SchemaAccumulator`), `_schema` rows, `_collections` row. Curated metadata follows "most specific wins" (C8): the collection description is the first of container `schema.yaml`, root `schema.yaml`, container README `contents` entry, root README `contents` entry; a container README's own `description` never becomes a collection's. Then `_readmes` rows and the root README.
+- `import_directory()` / `import_readme()` run `import_layout(discover_layout(...))` then `import_assets()`. A directory with neither README nor root `*.jsonl` raises `ValueError`.
+- `import_jsonl()` replaces one collection (replace semantics) and keeps its `_collections` row in place.
+- `import_assets()` stores `dir/media/**` bytes into `_assets` (replace semantics) by walking `iter_source_files()`, so symlinks and dot-prefixed files are never stored.
+- `export(output, nested=None, since=None, until=None)` builds an `ArchiveSpec` from the database (`_archive_spec()`) and hands it to `archive.write_spec()`. `nested=None` (the default) puts each collection at its stored path; `True` (`--nested`) forces `<name>/<name>.jsonl` with a README each; `False` (`--flat`) forces the root. The stored frontmatter is kept, `generator` and `datetime` included (each stamped only when absent); `arkiv_format: "0.3"` and `arkiv_writer: arkiv <version>` are set. An empty stored body gets `plain_paragraph()` (decision 13). Multi-collection container READMEs get one schema table per collection under `## Metadata Keys: <name>`. Records are read lazily and every column is type-checked, and `_export_media()` accepts only canonical `media/` paths, so a crafted database gives `ValueError`, never a traceback. `_media_prune_guard()` refuses to delete media files from a directory whose fingerprint differs from the stored `source_fingerprint` (the mirror of `refuse_unexported_writes`). Since/until slices skip collections left empty.
+- `build_database(source, output, *, fingerprint)` is the one way to produce a database from a directory, a `README.md`, or a bare `.jsonl`. It calls `refuse_unexported_writes()`, records the source's stat signature (and, with `fingerprint`, its content fingerprint), and builds through `bundle._atomic_replace()`, so a failed build leaves the previous database untouched. Nothing from the old database survives. The result keeps the replaced file's mode; a symlinked output has its target replaced. A database output's directory must exist.
+- `refuse_unexported_writes(db_path)` raises `ValueError` naming the export command when the database holds `insert_record()` writes since the last export, and refuses an existing SQLite file with no `records` table. A full db-to-directory export (no `--since`/`--until`, not a bundle) calls `store_source_fingerprint()` on the output, which clears the counter; a read-only source still exports, with a warning.
+- Freshness: `_source_fingerprint()` (content hash, used by `status`) and `_source_signature()` (sorted `(relpath, size, mtime_ns)` hashed, used by the auto-db) cover the same files, `_fingerprinted_files()`, which applies `bundle.is_fingerprinted()` (so `FIXITY.sha256` and `site/` at the root and in each container never count).
 - Read-only open builds the URI with `Path.as_uri()` (percent-encoded), so a path with `#`, `?`, `%`, spaces, or non-ASCII characters opens the file it names.
-- `insert_record()` is the append-only write path used by the MCP `write_record` tool. By design, it does NOT update the `_schema` table; the pre-computed schema reflects the state at last `arkiv convert`.
-- `refresh_schema()` recomputes and persists schema for a collection by scanning all records. Use after batches of `insert_record()` writes to bring the pre-computed schema back in sync.
-- `_save_schema_entries()` is the shared helper for writing to `_schema` table (used by both `import_jsonl` and `merge_curated_schema`)
-- `_store_readme_metadata()` / `_load_readme_metadata()` serialize README frontmatter + body to/from `_metadata` KV table
-- `export()` writes JSONL files + README.md + schema.yaml, preserving stored frontmatter metadata, and reconstructs the `media/` subtree from `_assets` (via `_export_assets()`: only canonical paths under `media/` are written, checked structurally and then on the resolved path, so a crafted row cannot overwrite `README.md` or a JSONL file; pre-`_assets` databases still work). Supports `nested` (per-collection subdirectories with own README + schema.yaml), `since`/`until` (temporal slicing with two-pass schema recomputation from filtered data), and schema-in-README injection via `render.py` sentinels
-- `get_readme()` is the public accessor for stored README metadata
+- `insert_record()` is the append-only write path used by the MCP `write_record` tool. It does NOT update `_schema`; `refresh_schema()` recomputes one collection's schema from its records.
 - `query()` is read-only (SELECT/WITH prefix check + sqlite3 authorizer). `query_bounded(sql, max_rows, timeout_s)` additionally caps rows and aborts a statement past the deadline with `ValueError` (sqlite progress handler).
 
 ### README / Archive Identity (`readme.py`)
 
-`Readme` dataclass with `frontmatter: dict` and `body: str`. Frontmatter is `---`-delimited YAML. Known frontmatter keys by convention: `name`, `description`, `datetime`, `generator`, `arkiv_format`, `contents`.
+`Readme` dataclass with `frontmatter: dict` and `body: str`. Frontmatter is `---`-delimited YAML. `parse_readme()` raises `ValueError` on invalid frontmatter YAML; `render_readme()` is the pure renderer and `save_readme()` wraps it. `archive_identity(readme, dirname)` is the one name and description cascade (frontmatter `name`, first level-one heading, directory name; frontmatter `description`, first paragraph), used by `get_manifest`. Frontmatter keys by convention: `name`, `description`, `datetime`, `generator` (the producer's, kept on round trips), `arkiv_format` (`"0.3"`), `contents`, `arkiv_writer` (`arkiv <version>`), `uri_scheme`.
+
+### Errors (`errors.py`)
+
+`ArkivWarning(UserWarning)`: a recoverable problem found while reading (reserved or colliding names, an unrecognized `arkiv_format`, a non-collection `schema.yaml` entry, a nested directory entry in a container README). Readers warn and keep reading.
 
 ### CLI (`cli.py`)
 
 Subcommands: `convert`, `schema`, `query`, `info`, `status`, `detect`, `fix`, `mcp`.
 
-`status DIR` reports whether `DIR` and its `arkiv.db` are in sync (via `Database.sync_status()`): it recomputes the directory's content fingerprint and compares it to the one stored at the last conversion (`_metadata['source_fingerprint']`), and reads `_metadata['inserts_since_convert']` (bumped by `insert_record`). Directory-to-db conversions call `store_source_fingerprint()` (via `build_database(..., fingerprint=True)`). The auto-db used by `query`/`mcp` is built by `_resolve_db()` through the same `build_database()` when missing, and rebuilt when `_source_changed_since()` finds any source file newer than the cache (a cheap mtime check), so reads never return records contradicting the authoritative directory; the guard in `refuse_unexported_writes()` stops a rebuild from destroying `--writable` writes.
+`status DIR` reports whether `DIR` and its `arkiv.db` are in sync (via `Database.sync_status()`): it recomputes the directory's content fingerprint and compares it to the stored one, and reads `inserts_since_convert`. The auto-db used by `query`/`mcp` (`arkiv.db` inside a directory, `<stem>.db` beside a bare `.jsonl`) is built by `_resolve_db()` through `build_database()` when missing, and rebuilt when `_source_changed_since()` finds the stored stat signature missing or different, which catches edits, deletions, renames, and older-mtime replacements. A 0.4.1 auto-db has no signature, so it is rebuilt once. The guard in `refuse_unexported_writes()` stops a rebuild from destroying `--writable` writes.
 
-`convert` is bidirectional: auto-detects direction from the input type. A `.db`/`.sqlite`/`.sqlite3` input produces a directory (or bundle if the output ends in `.zip`/`.tar.gz`/`.tgz`); anything else (directory, `.jsonl`, `.md`, bundle) produces a database. Output is positional and optional: a directory input with no output writes `arkiv.db` inside the directory; a `.db` input with no output writes to `./exported/`. `query` and `mcp` accept directories and JSONL files too, auto-creating `arkiv.db` on demand.
+`convert` is bidirectional: auto-detects direction from the input type. A `.db`/`.sqlite`/`.sqlite3` input produces a directory (or bundle if the output ends in `.zip`/`.tar.gz`/`.tgz`; missing parent directories are created); anything else (directory, `.jsonl`, `.md`, bundle) produces a database. Output is positional and optional: a directory input with no output writes `arkiv.db` inside the directory; a `.db` input with no output writes to `./exported/`.
 
 Key flags:
-- `convert`: `--nested` (per-collection subdirectories with own README/schema), `--since`/`--until` (temporal slicing). These only apply when producing a directory; using them with a database output is a hard error.
+- `convert`: `--nested` (one container per collection) and `--flat` (every collection at the root) are mutually exclusive; with neither, each collection goes to its stored path. `--since`/`--until` (temporal slicing). These only apply when producing a directory or bundle; using them with a database output is a hard error.
 - `mcp`: `--writable` (enable `write_record` tool for append-only inserts)
 
-Input routing inside `cmd_convert` (when producing a database): bundle → unpack to a tempdir then `build_database(tmp, ..., fingerprint=False)`; directory → `build_database(dir, ..., fingerprint=True)` (README.md if present, else root `*.jsonl`; neither is an error); `.md` → `build_database(readme, ..., fingerprint=False)`; else (a bare `.jsonl`) → `refuse_unexported_writes()` then `import_jsonl()`, which replaces only that collection. `build_database` rebuilds an existing output from scratch. The CLI uses lazy imports (`from .database import Database` inside functions) to keep startup fast.
+Input routing inside `cmd_convert` (when producing a database): bundle → unpack to a tempdir then `build_database(tmp, ..., fingerprint=False)`; directory → `build_database(dir, ..., fingerprint=True)`; `.md` → `build_database(readme, ..., fingerprint=False)`; else (a bare `.jsonl`) → `refuse_unexported_writes()` then `import_jsonl()`, which replaces only that collection. The CLI uses lazy imports (`from .database import Database` inside functions) to keep startup fast.
 
 Errors meant for the user must be `ValueError` or `FileNotFoundError`: `main()` prints those as `Error: ...` with exit 1, and anything else is a traceback.
 
-### Export (`database.py` export method)
-
-The `export()` method writes a full archive directory (JSONL + README.md + schema.yaml):
-- Schema-in-README injection: auto-generated schema tables are wrapped in HTML sentinels (`<!-- arkiv:schema:begin/end -->`). On re-export, the region between sentinels is replaced; prose outside is preserved.
-- Flat vs. nested modes: `nested=False` (default) writes all JSONL files at top level; `nested=True` creates a subdirectory per collection with its own README and schema.yaml.
-- Temporal slicing: `since` and `until` parameters filter records by timestamp; uses a two-pass approach where JSONL is written first, then schema is recomputed from the filtered output.
-- Empty collection skipping: collections that have zero records after filtering are not written to the output directory.
-
 ### Schema Rendering (`render.py`)
 
-`render_schema_summary()` and `render_schema_detail()` produce markdown tables from `CollectionSchema`. `inject_schema_block()` handles sentinel-based injection into README bodies (`<!-- arkiv:schema:begin/end -->`). Used by `export()`.
+`render_schema_summary()` and `render_schema_details()` produce markdown tables from `CollectionSchema`. `inject_schema_block()` handles sentinel-based injection into README bodies (`<!-- arkiv:schema:begin/end -->`): on re-export only the region between sentinels is replaced, and prose outside is preserved. Used by `build_members()`.
 
 ### Temporal Filtering (`timefilter.py`)
 
-`increment_iso_prefix()` handles ISO 8601 date arithmetic. `build_time_filter()` constructs SQL WHERE clauses for `--since`/`--until`. Used by `export()`.
+`increment_iso_prefix()` handles ISO 8601 date arithmetic. `build_time_filter()` constructs SQL WHERE clauses for `--since`/`--until`; zoned bounds are normalized to the canonical form first, and naive bounds with `T` are compared as given. Used by `export()`.
 
 ### Bundle Support (`bundle.py`)
 
-Self-contained module for `.zip` and `.tar.gz` archives. Public API:
-`is_bundle(path)`, `pack_bundle(directory, output)`,
-`unpack_bundle(bundle, target_dir)`, plus the 0.4.0 library layer
-(`write_bundle`, `records_to_jsonl`, `open_member`, `iter_jsonl`,
-`peek_jsonl`, `bundle_format`). `iter_source_files(source_dir)` also lives
-here (it was in `database.py`; `database` imports it): the one symlink-free,
-contained walk of the canonical source files, shared by `pack_bundle`, the
-source fingerprint, and `import_assets()`. The `cmd_convert` flow uses these
-to pack/unpack through a tempdir transparently when the user-supplied
-input or output is a bundle. `pack_bundle` excludes derived database
-files (`.db`/`.sqlite`/`.sqlite3`) and dot-prefixed entries: a bundle
-serializes the directory form, not its regenerable cache or hidden noise.
+Stdlib-only transport. Public API: `is_bundle`, `bundle_format`, `pack_bundle`, `unpack_bundle`, `write_bundle`, `records_to_jsonl`, `open_member`, `iter_jsonl`, `peek_jsonl`. Also home to the shared path primitives:
 
-Stdlib-only: zip with DEFLATE, tar with gzip. Modern formats like zstd
-or xz are deliberately excluded so bundles stay openable on any
-machine for decades. Both extractors apply path-traversal protection
-(rejects entries that resolve outside the target directory, via
-`_within` containment, not a string prefix), bound the entry count and
-total uncompressed size (`unpack_bundle(..., max_entries=, max_total_bytes=)`,
-defaults `_MAX_BUNDLE_ENTRIES`/`_MAX_BUNDLE_BYTES`) to resist zip/tar
-bombs, and on Python versions that have it (3.12+, and late 3.8-3.11
-security releases) use the native `filter="data"` safe-extraction mode.
-This matters because bundles may come from untrusted sources.
+- `safe_relpath(raw)` is the one relative-path validator (no non-string, empty, absolute, backslash, NUL, or empty/`.`/`..` component), used by member names, `contents` entries, media keys, and collection paths.
+- `iter_source_files(source_dir)`: the one symlink-free, contained walk of the canonical source files, shared by `pack_bundle`, the fingerprint and signature, `import_assets()`, and pruning.
+- Two predicates: `is_source_path()` decides bundle membership (excludes root-level `.db`/`.sqlite`/`.sqlite3` and dot-prefixed entries, so `site/` and `FIXITY.sha256` still ship); `is_fingerprinted()` is narrower and also excludes `FIXITY.sha256` and `site/` at the root and in each container, for the freshness checks.
+- `write_bundle(path, members)` takes `bytes` or a `Path` per member and streams `Path` members, so large media is never held in memory. It does not guarantee a compliant archive; `write_archive` does.
 
-Extraction hardening, applied by both extractors (and by `open_member`
-where noted):
-- Every member name goes through `_check_member_name()`: names that are
-  empty, absolute, contain a `..` part, or contain a backslash or NUL are
-  refused, and the normalized name, NFC-normalized and case-folded
-  (`_collision_key()`), is the duplicate key (`_check_unique()`), so
-  `x/../records.jsonl`, a repeated member, or `Records.jsonl` beside
-  `records.jsonl` (one file on APFS or NTFS) cannot make `convert` and
-  `iter_jsonl` see different data. Only the key folds; names are written
-  as given.
-- Tar: link members (hard or symbolic, even inside the archive), FIFOs,
-  devices, and every sparse variant are refused; only regular files and
-  directories are extracted. Members stream in, so the entry cap applies
-  before the rest of the archive is parsed.
-- Tar headers are bounded by `_CappedTarInfo`: a header over
-  `_MAX_TAR_HEADER_BYTES` (1 MiB) is refused before it is read, and
-  extended headers (GNU long name, pax) are charged per member across the
-  chain (`_HeaderBudget`, at most `_MAX_TAR_HEADER_CHAIN` = 8 deep).
-- Corrupt, truncated, or unreadable bundles, and files that are not the
-  archive their extension claims, surface as `ValueError`
-  (`_extract_errors()`, `_ZIP_UNREADABLE_ERRORS`), on unpack and in
-  `open_member` (which wraps the archive open and member scan, never its
-  `yield`); a missing bundle stays `FileNotFoundError`. `peek_jsonl`
-  returns `None` for any such input.
-- `write_bundle` refuses the names unpack would refuse and names that
-  collide after normalization, and writes atomically, so a failed write
-  leaves no partial bundle. `_atomic_replace(output, suffix)` is the one
-  replace policy for databases (`build_database`) and bundles
-  (`write_bundle`, `pack_bundle`): it replaces a symlink's target and keeps
-  the link, requires the target's directory to exist, writes a private
-  `mkstemp` temp named `.arkiv-*<suffix>` (short, so it fits NAME_MAX, and
-  dot-prefixed, so source walks skip it), then keeps the replaced file's
-  mode or, for a new file, the mode `_new_file_mode()` measures with an
-  empty probe file (the umask is never set to be read). `pack_bundle` declares each
-  member's size up front so zipfile switches to zip64 for members over
-  2 GiB. Output stays byte-reproducible.
-- JSONL readers (and `arkiv detect` / `arkiv fix`) accept a leading
-  UTF-8 BOM.
+Zip with DEFLATE, tar with gzip; zstd or xz are deliberately excluded so bundles stay openable on any machine for decades. Both extractors apply path-traversal protection (`_within` containment, not a string prefix), bound the entry count and total uncompressed size (`unpack_bundle(..., max_entries=, max_total_bytes=)`) to resist zip/tar bombs, and use the native `filter="data"` mode where Python has it. Bundles may come from untrusted sources.
 
-`arkiv query` and `arkiv mcp` deliberately do NOT auto-extract
-bundles. They reject bundle input with a helpful error directing the
-user to `arkiv convert` first. Bundles are transport containers, not
-working formats. See `docs/PHILOSOPHY.md` for the rationale.
+Extraction hardening, applied by both extractors (and by `open_member` where noted):
+- Every member name goes through `_check_member_name()` (built on `safe_relpath`), and the normalized name, NFC-normalized and case-folded (`_collision_key()`), is the duplicate key (`_check_unique()`), so `x/../records.jsonl`, a repeated member, or `Records.jsonl` beside `records.jsonl` cannot make `convert` and `iter_jsonl` see different data. Only the key folds; names are written as given.
+- Tar: link members, FIFOs, devices, and every sparse variant are refused; only regular files and directories are extracted. Members stream in, so the entry cap applies before the rest of the archive is parsed.
+- Tar headers are bounded by `_CappedTarInfo` (`_MAX_TAR_HEADER_BYTES` = 1 MiB per header, extended headers charged across the chain by `_HeaderBudget`, at most `_MAX_TAR_HEADER_CHAIN` = 8 deep).
+- Corrupt, truncated, or unreadable bundles, and files that are not the archive their extension claims, surface as `ValueError` (`_extract_errors()`, `_ZIP_UNREADABLE_ERRORS`), on unpack and in `open_member`; a missing bundle stays `FileNotFoundError`. `peek_jsonl` returns `None` for any such input.
+- `write_bundle` refuses the names unpack would refuse, names that collide after normalization, and a member that is also another member's directory, and writes atomically. `_atomic_replace(output, suffix)` is the one replace policy for databases and bundles: it replaces a symlink's target and keeps the link, requires the target's directory to exist (callers that should create it, `write_bundle` and `write_spec`, do so first; `build_database` does not), writes a private `mkstemp` temp named `.arkiv-*<suffix>`, then keeps the replaced file's mode or, for a new file, the mode `_new_file_mode()` measures. `pack_bundle` declares each member's size up front so zipfile switches to zip64 for members over 2 GiB. Output stays byte-reproducible.
+- JSONL readers (and `arkiv detect` / `arkiv fix`) accept a leading UTF-8 BOM.
 
 ### MCP Server (`server.py`)
 
-`ArkivServer` wraps a read-only `Database`. `run_mcp_server()` uses FastMCP (requires `pip install arkiv[mcp]`). All metadata is derived from the DB. No external files are needed at serve time. The MCP tool bodies live in testable `ArkivServer` methods (`get_manifest`, `get_schema`, `run_sql_capped`, `write_record`); the `@mcp.tool` closures are thin wrappers. `run_sql_capped` bounds what the LLM can pull at once: rows (`DEFAULT_MAX_ROWS`), execution time (`DEFAULT_QUERY_TIMEOUT_S`, 10 seconds; an over-long statement is aborted with `ValueError`), and text or blob cell size (`DEFAULT_MAX_CELL_CHARS`, 100000 characters), all via `Database.query_bounded`. It returns `{rows, row_count, truncated}`, plus `cells_truncated` (a count) and a `note` when any cell was cut, so the model knows to use `SUBSTR`; `get_schema` entries may carry `example`; `write_record` returns the inserted record or `{"error": ...}` (and refuses when the server is read-only).
+`ArkivServer` wraps a read-only `Database`. `run_mcp_server()` uses FastMCP (requires `pip install arkiv[mcp]`, Python 3.10+). All metadata is derived from the DB. The MCP tool bodies live in testable `ArkivServer` methods (`get_manifest`, `get_schema`, `run_sql_capped`, `write_record`); the `@mcp.tool` closures are thin wrappers. `get_manifest` takes name and description from `archive_identity()` and lists collections in collection order, each `file` its stored path. `run_sql_capped` bounds rows (`DEFAULT_MAX_ROWS`), execution time (`DEFAULT_QUERY_TIMEOUT_S`, 10 seconds), and text or blob cell size (`DEFAULT_MAX_CELL_CHARS`, 100000 characters), all via `Database.query_bounded`. It returns `{rows, row_count, truncated}`, plus `cells_truncated` and a `note` when any cell was cut. `get_schema` entries may carry `example`, `description`, and `value_descriptions`; a collection may carry `description` and `uri`. `write_record` returns the inserted record or `{"error": ...}` (and refuses when the server is read-only).
 
 ### Public API
 
 The `arkiv` package re-exports these symbols for use by consumers:
 
-- Record model: `Record`, `parse_record`, `parse_jsonl`
+- Producer: `write_archive`, `Collection`, `ArchiveResult`
+- Record model: `Record`, `parse_record`, `parse_jsonl`, `normalize_timestamp`
 - Schema: `SchemaEntry`, `CollectionSchema`, `discover_schema`, `load_schema_yaml`, `save_schema_yaml`
 - README: `Readme`, `parse_readme`, `save_readme`
 - Database: `Database`
+- Bundles: `bundle_format`, `is_bundle`, `iter_jsonl`, `open_member`, `pack_bundle`, `peek_jsonl`, `records_to_jsonl`, `unpack_bundle`, `write_bundle`
+- Warnings: `ArkivWarning`
+
+`RECOMMENDED_MEDIA_MIMETYPES` lives in `arkiv.archive`.
 
 ## Archive Format
 
 ```
 archive/
 ├── README.md           # Self-description (YAML frontmatter + markdown)
-├── schema.yaml         # Structured metadata schema (auto-generated, curatable)
+├── schema.yaml         # Data dictionary (canonical shape, curatable)
 ├── conversations.jsonl
-└── bookmarks.jsonl
+├── bookmarks.jsonl
+└── media/              # files records refer to
 ```
 
-With `--nested` export:
+With containers (as `--nested` writes, or as a producer lays them out):
 
 ```
 archive/
@@ -238,22 +205,25 @@ archive/
     └── bookmarks.jsonl
 ```
 
-- **README.md** -- YAML frontmatter (`name`, `description`, `datetime`, `generator`, `arkiv_format`, `contents`) + markdown body
-- **schema.yaml** -- per-collection metadata keys with type, count, values, description
-- **Merge-on-import** -- live fields (type, count) recomputed from data; stable fields (description, curated values) preserved
+- **README.md** -- YAML frontmatter (`name`, `description`, `datetime`, `generator`, `arkiv_format`, `contents`, `arkiv_writer`, optional `uri_scheme`) + markdown body
+- **schema.yaml** -- one entry per collection: `description`, `uri`, `record_count`, `fields`, `metadata_keys` (SPEC 1.4)
+- **Merge-on-import** -- live fields (`record_count`, counts, `type`, `values`, `example`) recomputed from data every time; curated fields (descriptions, `uri`, `value_descriptions`) preserved
+- **Reserved names** -- `media` and `site` cannot be collection names; writers refuse them, readers warn
 
-A curated example archive lives at `examples/repos/` and is verified by `test_integration.py::test_example_archive_roundtrip`.
+A curated example archive lives at `examples/repos/` and is verified by `test_integration.py::test_example_archive_roundtrip`. Regenerate it with a CLI round trip (`arkiv convert examples/repos x.db`, then `arkiv convert x.db <dir>`) after a format change. `tests/fixtures/v041-archive` is a frozen 0.4.1 export used by the upgrade tests; never regenerate it.
 
 ## Key Principles
 
 1. All record fields optional -- permissive input, best-effort processing
-2. Two interconvertible forms (directory and database). Directory is authoritative on divergence.
-3. Standards-based -- MIME types, URIs, ISO 8601, SQL
+2. The directory is the archive; the database is derived from it (`--writable` is the one exception). Directory is authoritative on divergence.
+3. Standards-based -- MIME types, URIs, RFC 3339 / ISO 8601, SQL
 4. Document-oriented, not relational
+5. Every rule exists once: one path validator (`safe_relpath`), one collection-name rule, one collection rule (`discover_layout`), one schema discovery (`SchemaAccumulator`), one serializer (`Record.to_json`), one member builder (`build_members`)
+6. No longecho import under `src/`, and no copy of longecho's durable-format list in arkiv: point at `longecho formats` and test against it
 
 ## Tech Stack
 
-- Python 3.8+, sqlite3 (stdlib), json (stdlib), pyyaml, MCP Python SDK
+- Python 3.8+, sqlite3 (stdlib), json (stdlib), pyyaml (the only runtime dependency), MCP Python SDK (`arkiv[mcp]`, Python 3.10+)
 
 ## Releases
 
@@ -261,13 +231,14 @@ A curated example archive lives at `examples/repos/` and is verified by `test_in
 string and must be bumped together. Each release also updates
 `CHANGELOG.md` (Keep-a-Changelog format) and gets a git tag
 `v<version>`. The `arkiv_format` field in exported READMEs is a
-separate version (currently `"0.2"`) tracking the on-disk format
-spec, not the package release.
+separate version (currently `"0.3"`, `archive.ARKIV_FORMAT`) tracking
+the on-disk format spec, not the package release. Readers accept
+`"0.2"`, `"0.3"`, and a missing value.
 
 Before a release, run the full suite on 3.12 (the dev venv), 3.10 (the
-`arkiv[mcp]` floor), and 3.8 (the runtime floor); behaviour differs
-across that range (for example `sqlite3.set_authorizer(None)` before
-3.11):
+`arkiv[mcp]` floor), and 3.8 (the runtime floor); CI does the same.
+Behaviour differs across that range (for example
+`sqlite3.set_authorizer(None)` before 3.11):
 
 ```bash
 uv run --no-project --python 3.10 --with-editable . --with pytest python -m pytest -q
@@ -280,13 +251,18 @@ uv run --no-project --python 3.8 --with-editable . --with pytest python -m pytes
   transport not a third form, the regenerability principle. Read this
   before making design decisions; the language used in code comments
   and commits assumes this framing.
-- `SPEC.md` -- the format spec (Parts 1-2 normative, Part 3 reference
-  implementation notes, Part 4 ecosystem context).
+- `SPEC.md` -- the format spec (Parts 1-2 normative with RFC 2119
+  keywords, Part 3 reference implementation, Part 4 ecosystem and the
+  longecho contract).
+- `docs/specs/2026-10-22-arkiv-0.5.0-producer-contract-design.md` --
+  the 0.5.0 design ("spec section N" in code comments). "Decision N"
+  in code comments refers to the "Plan-level decisions" of
+  `docs/plans/2026-10-21-arkiv-0.5.0-producer-contract.md`.
 - `CHANGELOG.md` -- per-release summary of breaking changes, additions,
   fixes.
 
 ## Related Projects
 
-- [longshade](../longshade/) -- Persona packaging convention (consumer of arkiv)
-- [memex](../memex/), [mtk](../mtk/), [btk](../btk/), [ptk](../ptk/), [ebk](../ebk/), [repoindex](../repoindex/), [chartfold](../chartfold/) -- Source toolkits (producers of arkiv archives)
-- [longecho](../longecho/) -- longecho compliance validator. arkiv archives are longecho-compliant by construction; the two projects compose without code coupling.
+- longshade -- Persona packaging convention (consumer of arkiv)
+- [llm-memex](../../memex/llm-memex/), [mail-memex](../../memex/mail-memex/), [bookmark-memex](../../memex/bookmark-memex/), [photo-memex](../../memex/photo-memex/), [book-memex](../../memex/book-memex/), [health-memex](../../memex/health-memex/), [repoindex](../repoindex/) -- Source toolkits (producers of arkiv archives)
+- [longecho](../longecho/) -- longecho compliance validator. Its `docs/ideas/arkiv-boundary.md` and SPEC 4.4 are the shared contract and change together.

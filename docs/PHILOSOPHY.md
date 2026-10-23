@@ -30,7 +30,7 @@ arkiv and longecho together address both axes without collapsing them into each 
 The longecho criteria are minimal by design:
 
 1. There is a README (plain text or markdown) that explains what the data is.
-2. The data lives in formats that do not require proprietary software to read (`.txt`, `.md`, `.json`, `.jsonl`, `.db`, `.csv`, `.yaml`, `.jpg`, `.png`, ...).
+2. The data lives in formats that do not require proprietary software to read. longecho keeps the list of such formats, each with the reason it qualifies; `longecho formats` prints it, and https://queelius.github.io/longecho/spec/ explains it. arkiv points at that list rather than copying it.
 3. Everything works offline.
 
 Notice what longecho does *not* prescribe:
@@ -59,7 +59,7 @@ On top of this format, arkiv provides:
 
 3. **An MCP server.** Three read-only tools (`get_manifest`, `get_schema`, `sql_query`) plus an optional append-only `write_record`. Any LLM with MCP support can load an arkiv archive, learn its structure, and query it in natural language. The server does not interpret the data; it exposes it.
 
-The format is designed so that **the SQLite database is completely regenerable from the directory form**. If you delete the .db file, `arkiv convert ./archive/` rebuilds it. This means the query layer never becomes the source of truth. The JSONL files plus the README plus the schema.yaml are enough to reconstruct everything.
+The format is designed so that **the SQLite database is regenerable from the directory form**. If you delete the .db file, `arkiv convert ./archive/` rebuilds it. This means the query layer never becomes the source of truth. The JSONL files, the README, the schema.yaml, and `media/` are enough to reconstruct everything. The one exception is the optional `write_record` tool (`arkiv mcp --writable`): what it writes lives only in the database until you export it back into the directory, and arkiv refuses to rebuild over such writes.
 
 ---
 
@@ -71,10 +71,11 @@ longecho looks at a directory and asks: does it have a README? Are the files in 
 
 arkiv produces directories that happen to be longecho-compliant for free:
 
-- The exported README.md has a YAML frontmatter with `name`, `description`, `generator`, `contents`, and the body contains auto-generated data dictionary tables. longecho's compliance check finds the README.
-- The JSONL files are durable-format text. longecho's compliance check finds them.
-- The optional SQLite database is also durable-format. longecho's compliance check finds it too.
-- The schema.yaml is durable-format YAML.
+- The README.md has a YAML frontmatter with `name`, `description`, `generator`, `contents`, and the body opens with a plain-language paragraph and contains generated data dictionary tables. longecho's compliance check finds the README.
+- The JSONL files and schema.yaml are plain text in formats on longecho's durable list.
+- Media files are the producer's choice. arkiv recommends formats on longecho's list and tests that every type it recommends passes longecho's check.
+
+This is checked, not assumed: arkiv's test suite runs `longecho check` on everything arkiv writes and requires it to pass with no warnings.
 
 Dropped onto any filesystem, an arkiv archive is simultaneously:
 - A longecho-compliant source (readable with a text editor or LLM in the future)
@@ -124,11 +125,11 @@ Each layer is independently functional. If the top layer disappears (MCP goes aw
 An arkiv archive has two interconvertible representations:
 
 - **Directory form**: README.md + schema.yaml + *.jsonl files. Human-readable, git-diffable, appendable with `echo >>`, editable with a text editor.
-- **Database form**: a single SQLite file containing `records`, `_schema`, and `_metadata` tables. Queryable, single-file-portable, LLM-accessible via MCP.
+- **Database form**: a single SQLite file holding the records, the schema, the READMEs, the collection layout, and `media/`. Queryable, single-file-portable, LLM-accessible via MCP.
 
-Both forms are **complete**. A single command, `arkiv convert`, regenerates either form from the other (the direction is auto-detected from the input type). The conversion is lossless in both directions. Neither form is a cache of the other; they are isomorphic representations optimized for different access patterns.
+The directory is the archive, and the database is a derived view of it. A single command, `arkiv convert`, goes either way (the direction is auto-detected from the input type), and the conversion is lossless in both directions: a round trip gives back the same files, nested layout and the producer's identity included. So the database holds everything the directory holds, but it is the one you can delete and rebuild.
 
-**Why the directory form is authoritative on divergence.** If the two forms get out of sync (someone edits a JSONL file after importing, or `insert_record` writes to the database without re-exporting), a conflict-resolution rule is needed. The directory form wins for three reasons:
+**Why the directory form is authoritative on divergence.** If the two forms get out of sync (someone edits a JSONL file after importing, or `write_record` writes to the database without re-exporting), a conflict-resolution rule is needed. The directory form wins for three reasons:
 
 1. **Accessibility under degraded conditions.** A plaintext JSONL file is readable with `cat` in any terminal, on any OS, in any era. A SQLite binary requires a specific parser. The accessibility gap is permanent. When you are trying to recover data from a failing disk, an old backup, or a format you barely remember, plaintext is the last thing to become unreadable.
 
@@ -136,9 +137,11 @@ Both forms are **complete**. A single command, `arkiv convert`, regenerates eith
 
 3. **Version control.** JSONL files diff meaningfully in git. SQLite binaries do not. For archives that evolve over time (and personal archives always do), the ability to see what changed, when, and why, is a form of durability that binary formats cannot provide.
 
-These properties are why the spec says "if they diverge, the directory form is authoritative." It is not because the directory form is more complete (it is not; both forms contain the same data). It is because the directory form is more *survivable*.
+These properties are why the spec says "if they diverge, the directory form is authoritative." It is not because the directory form is more complete (both forms hold the same data). It is because the directory form is more *survivable*.
 
-**Detecting divergence.** When `arkiv convert` builds a database from a directory, the reference tool stores a content fingerprint (a hash over the README, schema.yaml, JSONL collections, and the media/ subtree) in the `_metadata` table, and resets a counter of records inserted since that conversion. Each `insert_record` (the `--writable` write path) bumps the counter. The `arkiv status <dir>` command then reports whether the two forms are in sync, whether the directory has been modified since conversion (recomputing and comparing the fingerprint), or whether the database has writes not yet exported. Separately, the auto-created `arkiv.db` used by `arkiv query` and `arkiv mcp` is rebuilt automatically when any source file is newer than the cache, so a read never returns records that contradict the authoritative directory.
+**The one exception: `--writable`.** `arkiv mcp --writable` lets an LLM append records with `write_record`. Those records exist only in the database until you export it (`arkiv convert archive/arkiv.db archive/`). Until then the database holds something the directory does not, so arkiv refuses any rebuild that would destroy it and names the export command instead. Exporting makes the directory complete again.
+
+**Detecting divergence.** When `arkiv convert` builds a database from a directory, the reference tool stores a content fingerprint (a hash over every file of the directory form, except the derived database, hidden files, and the `FIXITY.sha256` and `site/` that longecho writes) in the `_metadata` table, and resets a counter of records written since that conversion. Each `write_record` bumps the counter. The `arkiv status <dir>` command then reports whether the two forms are in sync, whether the directory has been modified since conversion (recomputing and comparing the fingerprint), or whether the database has writes not yet exported. Separately, the auto-created `arkiv.db` used by `arkiv query` and `arkiv mcp` is rebuilt automatically when the source files change (a cheap signature of their names, sizes, and modification times no longer matches), so a read never returns records that contradict the authoritative directory.
 
 ---
 
@@ -151,13 +154,13 @@ An arkiv archive may be packed into a `.zip` or `.tar.gz` for transport or stora
 This has concrete consequences for the arkiv CLI:
 
 - `arkiv convert bundle.zip archive.db` works, because conversion is explicit. The tool transparently unpacks to a temporary directory, imports, and discards the tempdir. The bundle is "consumed" into the database form.
-- `arkiv convert archive.db bundle.zip` works for the same reason. The tool builds the directory in a tempdir, packs it, and discards the tempdir.
+- `arkiv convert archive.db bundle.zip` works for the same reason. The tool writes the same members it would write into a directory straight into the bundle.
 - `arkiv query bundle.zip "..."` does **not** work. Query asks the tool to *operate* on the archive, and operating on a packed bundle is not a thing. The user gets a clear error: "bundle.zip is a packed bundle, not a working archive. Unpack first."
 - Same for `arkiv mcp bundle.zip` and any other read or write operation.
 
 **Why not auto-extract for convenience?** Auto-extracting on every read would encode an implicit opinion about how bundles should be unpacked (sibling directory? tempdir? named what?) that belongs to the user, not the tool. It would also create lingering extracted directories the user didn't ask for and has to manage. The principle "bundles are for transport" is cleaner and more honest: the format has two forms (directory and database), plus a serialization (bundle). You opt into the serialization when you ship, and opt out of it when you work.
 
-This also matches longecho's stance: longecho recognizes `.zip`, `.gz`, and `.tgz` as durable formats for compliance purposes, but does not extract, traverse, or inspect their contents. A bundle is an opaque durable artifact to longecho. The two projects agree: bundles are shipping containers, not working formats.
+This also matches longecho's stance: longecho counts a bundle as a durable file, but does not extract, traverse, or inspect its contents. A bundle on its own is therefore not a source longecho can see; a producer that wants it found puts it in a directory with a README, or better, writes the directory form. The two projects agree: bundles are shipping containers, not working formats.
 
 ---
 
@@ -175,7 +178,7 @@ The practical effect: an arkiv archive stays useful even as your own ideas about
 
 With this framing, the roles in the ecosystem become clearer:
 
-**Source toolkits** (memex, mtk, btk, ptk, ebk, repoindex, chartfold) are producers. Their job is to extract data from some silo (ChatGPT, Gmail, browser bookmarks, camera roll, reading app, git repos, EHRs) and write it as JSONL records. Each toolkit knows the idiosyncrasies of its silo; none of them need to know about longecho or arkiv directly, as long as they produce valid JSONL and a README.
+**Source toolkits** (llm-memex, mail-memex, bookmark-memex, photo-memex, book-memex, health-memex, repoindex) are producers. Their job is to extract data from some silo (ChatGPT, Gmail, browser bookmarks, camera roll, reading app, EHRs, git repos) and write it as an arkiv archive. Each toolkit knows the idiosyncrasies of its silo. Valid JSONL and a README are not quite enough: the README needs `contents` (or the collections must sit at the root), and `schema.yaml` has one shape. The simple way to get all of it right is to call arkiv's `write_archive`, which writes the README, `schema.yaml`, the JSONL files, and `media/` together. A toolkit that does need not know anything about longecho.
 
 **arkiv** is an interchange format and query layer. It turns a collection of JSONL files into a queryable archive without imposing a schema. It does not *own* the data; it provides a structural layer over it.
 
@@ -183,7 +186,7 @@ With this framing, the roles in the ecosystem become clearer:
 
 **Consumers** (longshade, analytics tools, any LLM via MCP) read arkiv archives and do something specific with them, usually oriented around a single use case like "be a conversable persona" or "generate a quarterly health summary".
 
-**The archive directory** is the shared substrate. Every role in the ecosystem reads or writes it. The SQLite database is an isomorphic peer of the directory form, not a derivative. But the directory form is the one that toolkits produce, that longecho validates, that humans inspect, and that git can version-control. The database form is what the MCP server reads and what SQL queries target. Both are complete; each is optimized for a different surface.
+**The archive directory** is the shared substrate. Every role in the ecosystem reads or writes it. It is the one that toolkits produce, that longecho validates, that humans inspect, and that git can version-control. The SQLite database is derived from it: what the MCP server reads and what SQL queries target, holding the same data, rebuilt whenever the directory changes.
 
 ---
 
@@ -191,7 +194,7 @@ With this framing, the roles in the ecosystem become clearer:
 
 The temptation in personal data tooling is to pick one axis and commit to it completely. Build a slick queryable app and accept that it will die when the company dies. Or hoard plain-text files and accept that you cannot actually use them without writing scripts every time.
 
-arkiv and longecho together let you refuse that trade-off. You get the modern queryable layer (SQL, LLM interface, structured metadata) *and* you get the distant-future survivability (plain files, self-describing, durable formats). Not as a compromise, but as consequences of a single design: **maintain two isomorphic representations of the same data, one optimized for humans and durability, the other optimized for machines and queries, with lossless conversion between them**.
+arkiv and longecho together let you refuse that trade-off. You get the modern queryable layer (SQL, LLM interface, structured metadata) *and* you get the distant-future survivability (plain files, self-describing, durable formats). Not as a compromise, but as consequences of a single design: **keep the data as plain, self-describing files for humans and durability, and derive a representation for machines and queries from them, with lossless conversion between the two**.
 
 This is the only design choice that really matters. Everything else in both specs follows from it.
 

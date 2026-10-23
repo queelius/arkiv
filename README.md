@@ -2,6 +2,12 @@
 
 Universal personal data format. JSONL in, SQL out, MCP to LLMs.
 
+arkiv stores personal data as a plain directory: a README.md that says what
+it is, a schema.yaml data dictionary, and one JSONL file per collection.
+`arkiv convert` turns that directory into a single SQLite file and back.
+`arkiv mcp` lets an LLM query it. A .zip or .tar.gz of the directory is for
+shipping only.
+
 ## The Format
 
 Every record is a JSON object. All fields optional.
@@ -22,8 +28,10 @@ SQLite database (queryable, efficient, standard SQL)
 MCP server (tools → any LLM)
 ```
 
-The two forms (directory and database) are isomorphic peers. `arkiv convert`
-goes either direction, auto-detected from input type.
+The directory is the archive; the database is a derived view, rebuilt from
+it whenever needed. `arkiv convert` goes either direction, auto-detected from
+input type. The one exception is `arkiv mcp --writable`: its writes live only
+in the database until you export them (`arkiv convert archive.db archive/`).
 
 ## Quick Start
 
@@ -43,38 +51,63 @@ arkiv convert archive.db 2024/ --since 2024-01-01         # temporal slice
 arkiv convert archive.db archive.zip                      # pack for transport
 ```
 
-## Library: reading and writing bundles
+## Library: writing an archive
 
-Tools that produce or consume arkiv archives (the `*-memex` exporters and
-importers, for example) can use the bundle layer directly instead of
-reimplementing zip/tar handling:
+Tools that produce archives (the `*-memex` exporters, for example) call
+`write_archive`. It writes the README (with `contents`), a canonical
+`schema.yaml`, one JSONL file per collection, and `media/`, so the result is
+a complete archive that `longecho check` accepts:
 
 ```python
-from arkiv import write_bundle, records_to_jsonl, iter_jsonl, peek_jsonl
+from datetime import datetime, timezone
 
-# Directory, .zip, or .tar.gz, chosen by extension. Byte-reproducible:
-# identical records always produce identical bundle bytes.
-write_bundle("export.zip", {
-    "records.jsonl": records_to_jsonl(records),
-    "schema.yaml": schema_bytes,
-    "README.md": readme_bytes,
-})
+from arkiv import Collection, write_archive
 
-# Stream records from a directory, .zip, .tar.gz, or bare .jsonl / .jsonl.gz
-# (members are read in place, never extracted). Non-object lines are skipped.
-for record in iter_jsonl("export.zip", member="records.jsonl"):
-    ...
+notes = [
+    {
+        "mimetype": "text/plain",
+        "content": "Trust the future.",
+        "timestamp": datetime(2024, 1, 15, 10, 30, tzinfo=timezone.utc),
+        "metadata": {"tag": "motto"},
+    },
+    {
+        "mimetype": "image/png",
+        "uri": "file://media/photos/talk.png",
+        "metadata": {"caption": "My talk"},
+    },
+]
 
-first = peek_jsonl(path)  # None if absent or unreadable: for format detection
+result = write_archive(
+    "my-archive",  # a directory; "my-archive.zip" would write a bundle
+    {
+        "notes": Collection(
+            notes,  # any iterable of dicts; a generator is streamed, not held
+            description="Short notes and the files they mention",
+            keys={"tag": "A one-word label", "caption": "What the image shows"},
+        ),
+    },
+    name="My archive",
+    description="Notes from 2024",
+    generator="my-exporter 1.0",
+    media={"photos/talk.png": b"\x89PNG\r\n\x1a\n"},  # bytes, or a file path
+)
+print(result.form, dict(result.record_counts))  # directory {'notes': 2}
 ```
 
-`pack_bundle` / `unpack_bundle` convert a whole directory tree (including
-`media/`) to and from a bundle; unpacking rejects path escapes and
-decompression bombs.
+Running it again over the same directory is a re-export: collections and
+media no longer written are removed, and every other file there is kept.
+
+The lower-level bundle layer is there for tools that need it:
+`write_bundle` writes named members as a directory, `.zip`, or `.tar.gz`;
+`iter_jsonl` and `peek_jsonl` stream records out of any of these (or a bare
+`.jsonl` / `.jsonl.gz`) without extracting; `pack_bundle` / `unpack_bundle`
+convert a whole directory tree. Unpacking rejects path escapes and
+decompression bombs. See [SPEC.md](SPEC.md) section 3.4.
 
 ## MCP Tools
 
-Read-only by default. Start with `arkiv mcp --writable db` to enable the write tool.
+`pip install arkiv[mcp]` (Python 3.10 or newer; the rest of arkiv runs on
+3.8). Read-only by default. Start with `arkiv mcp --writable db` to enable the write tool.
 
 | Tool | Description | Mode |
 |------|-------------|------|
@@ -86,7 +119,7 @@ Read-only by default. Start with `arkiv mcp --writable db` to enable the write t
 ## Why
 
 - Your data lives in silos (ChatGPT, email, bookmarks, photos, voice memos)
-- Source toolkits (memex, mtk, btk, ptk, ebk) export it as JSONL
+- Source toolkits (llm-memex, mail-memex, bookmark-memex, photo-memex, book-memex, health-memex) export it as arkiv archives
 - arkiv gives you one format, one database, one query interface
 - Any LLM can query it via MCP
 - JSONL is human-readable and durable. SQLite is the most deployed database in history.
