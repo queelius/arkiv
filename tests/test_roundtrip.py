@@ -637,3 +637,63 @@ def test_export_edge_cases(tmp_path):
     with pytest.raises(ValueError, match="not a directory"):
         export(db_path, tmp_path / "file")
     assert (tmp_path / "file").read_text() == "x"
+
+
+def test_old_db_contents_descriptions_survive_export(tmp_path):
+    # Coordinator ruling on Task 9 concern 2: a collection with no
+    # _collections row takes its description from the stored root contents
+    # entry naming it (`<name>.jsonl`, else 0.4 nested-style `<name>/`), as
+    # 0.4.1's export did; dropping it would lose data on upgrade.
+    db_path = tmp_path / "old.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript("""
+        CREATE TABLE records (id INTEGER PRIMARY KEY, collection TEXT,
+            mimetype TEXT, uri TEXT, content TEXT, timestamp TEXT,
+            timestamp_original TEXT, metadata JSON);
+        CREATE TABLE _schema (collection TEXT, key_path TEXT, type TEXT,
+            count INTEGER, sample_values TEXT, description TEXT, example TEXT);
+        CREATE TABLE _metadata (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE _assets (path TEXT PRIMARY KEY, content BLOB);
+        """)
+    conn.executemany(
+        "INSERT INTO records (collection, content) VALUES (?, ?)",
+        [("a", "x"), ("b", "y"), ("c", "z")],
+    )
+    conn.execute(
+        "INSERT INTO _metadata VALUES ('readme_frontmatter', ?)",
+        (
+            "name: Old\ncontents:\n- path: a.jsonl\n  description: A\n"
+            "- path: b/\n  description: B\n",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    out = export(db_path, tmp_path / "out")
+    schema = yaml.safe_load((out / "schema.yaml").read_text("utf-8"))
+    assert schema["a"]["description"] == "A"
+    assert schema["b"]["description"] == "B"
+    assert "description" not in schema["c"]
+    assert readme(out)[0]["contents"] == [
+        {"path": "a.jsonl", "description": "A"},
+        {"path": "b.jsonl", "description": "B"},
+        {"path": "c.jsonl"},
+    ]
+
+
+def test_stored_row_keeps_its_own_description(tmp_path):
+    # A _collections row with no description stays without one, even when
+    # the stored contents entry has text (the row is the database's truth).
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.jsonl").write_text('{"content": "x"}\n')
+    db_path = to_db(src, tmp_path / "a.db")
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO _metadata VALUES ('readme_frontmatter', ?)",
+        ("contents:\n- path: a.jsonl\n  description: Stale\n",),
+    )
+    conn.commit()
+    conn.close()
+    out = export(db_path, tmp_path / "out")
+    assert readme(out)[0]["contents"] == [{"path": "a.jsonl"}]

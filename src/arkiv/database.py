@@ -186,6 +186,19 @@ def _export_path(row: CollectionRow, nested: Optional[bool]) -> str:
     return f"{name}.jsonl"
 
 
+def _listed_description(contents: Any, name: Any) -> Optional[str]:
+    """The description of a collection with no ``_collections`` row (a 0.4
+    database, or one made by ``write_record``), from the stored root
+    ``contents`` entry naming it: ``<name>.jsonl`` first, then the 0.4
+    nested-style ``<name>/``, as 0.4.1's export read it. A collection that
+    has a row keeps the row's description, so this is never asked for it."""
+    by_path: Dict[str, Any] = {}
+    for item in contents if isinstance(contents, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            by_path.setdefault(item["path"], item.get("description"))
+    return _first_text(by_path.get(f"{name}.jsonl"), by_path.get(f"{name}/"))
+
+
 def _generated_readme(row: CollectionRow) -> Readme:
     """The README of a per-collection container ``nested=True`` creates."""
     frontmatter: Dict[str, Any] = {"name": row.name}
@@ -1075,8 +1088,9 @@ class Database:
 
         rows = self.load_collections()
         known = {row.name for row in rows}
+        contents = frontmatter.get("contents")
         rows.extend(
-            CollectionRow(name=r[0])
+            CollectionRow(name=r[0], description=_listed_description(contents, r[0]))
             for r in self.conn.execute(
                 "SELECT DISTINCT collection FROM records ORDER BY collection"
             )
