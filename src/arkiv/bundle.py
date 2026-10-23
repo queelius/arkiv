@@ -372,6 +372,19 @@ def iter_source_files(source_dir: PathLike) -> Iterator[Tuple[str, Path]]:
             yield rel.as_posix(), p
 
 
+def iter_media_files(archive_root: PathLike) -> Iterator[Tuple[str, Path]]:
+    """Yield ``(relposix, path)`` for each file of the archive's ``media/``
+    subtree, as :func:`iter_source_files` walks the archive root: the one
+    media walk, shared by asset import and re-export pruning. Walking from
+    the root matters: ``media/viewer.db`` is content, while the same file
+    walked from ``media/`` itself would look like the root's derived
+    database and be skipped."""
+    prefix = _MEDIA_TOP + "/"
+    for rel, path in iter_source_files(archive_root):
+        if rel.startswith(prefix):
+            yield rel, path
+
+
 # Fixed member metadata, so packing identical content yields identical
 # bytes: zip's earliest representable date (it cannot store 1970), tar's
 # epoch, and no owner identity (which would also leak the packer's uid).

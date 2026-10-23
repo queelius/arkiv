@@ -37,7 +37,7 @@ from .bundle import (
     _normalized_members,
     _within,
     bundle_format,
-    iter_source_files,
+    iter_media_files,
     safe_relpath,
     write_bundle,
 )
@@ -789,12 +789,9 @@ def stale_paths(target: Path, members: Mapping[str, Member]) -> StalePaths:
     files = [
         c.path for c in layout.collections if _collision_key(c.path) not in new_keys
     ]
-    media = target / _MEDIA_TOP
-    if media.is_dir() and not media.is_symlink() and _within(media, target):
-        for rel, _ in iter_source_files(media):
-            name = f"{_MEDIA_TOP}/{rel}"
-            if _collision_key(name) not in new_keys:
-                files.append(name)
+    for name, _ in iter_media_files(target):
+        if _collision_key(name) not in new_keys:
+            files.append(name)
     used = {_collision_key(d) for d in _member_dirs(new)}
     containers = [d for d in layout.containers if _collision_key(d) not in used]
     return StalePaths(files=list(dict.fromkeys(files)), containers=containers)

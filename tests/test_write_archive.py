@@ -482,3 +482,14 @@ def test_broken_existing_readme_raises_before_any_record(tmp_path):
         write(out, {"c": gen()})
     assert pulled == []
     assert sorted(p.name for p in out.iterdir()) == ["README.md"]
+
+
+def test_reexport_prunes_database_files_in_media(tmp_path):
+    # Final review F2: media/viewer.db is content (import_assets stores it),
+    # so a re-export without it must delete it, or the next convert brings
+    # it back.
+    out = tmp_path / "arc"
+    write(out, media={"viewer.db": b"sqlite-ish", "x.sqlite3": b"s", "x.png": b"p"})
+    assert (out / "media" / "viewer.db").read_bytes() == b"sqlite-ish"
+    write(out, media={"x.png": b"p"})
+    assert sorted(p.name for p in (out / "media").iterdir()) == ["x.png"]

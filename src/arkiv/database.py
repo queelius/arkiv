@@ -27,6 +27,7 @@ from .bundle import (
     Member,
     _atomic_replace,
     is_fingerprinted,
+    iter_media_files,
     iter_source_files,
     safe_relpath,
 )
@@ -1270,14 +1271,12 @@ class Database:
         """
         self.conn.execute("DELETE FROM _assets")
         count = 0
-        prefix = _MEDIA_DIRNAME + "/"
-        for rel, path in iter_source_files(source_dir):
-            if rel.startswith(prefix):
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO _assets (path, content) VALUES (?, ?)",
-                    (rel, path.read_bytes()),
-                )
-                count += 1
+        for rel, path in iter_media_files(source_dir):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO _assets (path, content) VALUES (?, ?)",
+                (rel, path.read_bytes()),
+            )
+            count += 1
         self.conn.commit()
         return count
 
