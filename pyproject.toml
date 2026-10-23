@@ -44,7 +44,8 @@ dev = [
     "black",
     "flake8",
     "mypy",
-    "mcp[cli]",
+    "mcp[cli]; python_version >= '3.10'",
+    "longecho>=0.6.0; python_version >= '3.9'",
 ]
 
 [project.scripts]
