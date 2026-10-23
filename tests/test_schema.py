@@ -789,3 +789,14 @@ class TestOverlayCurated:
         overlay_curated(base, over)
         assert base.description == "b"
         assert base.metadata_keys["a"].description is None
+
+
+def test_render_schema_yaml_fields_in_record_field_order():
+    from arkiv.schema import FieldEntry, render_schema_yaml
+
+    schema = CollectionSchema(
+        record_count=1,
+        fields={"timestamp": FieldEntry(count=1), "mimetype": FieldEntry(count=1)},
+    )
+    data = yaml.safe_load(render_schema_yaml({"c": schema}))
+    assert list(data["c"]["fields"]) == ["mimetype", "timestamp"]

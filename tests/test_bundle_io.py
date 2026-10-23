@@ -99,6 +99,53 @@ class TestWriteAndRead:
             write_bundle(tmp_path / name, MEMBERS)
 
 
+@pytest.mark.parametrize("name", WRITABLE)
+def test_write_bundle_streams_path_members(tmp_path, name):
+    """A Path member's bytes land in every form, and a bundle built from Path
+    members is byte-identical to one built from the same bytes."""
+    src = tmp_path / "src"
+    src.mkdir()
+    paths = {}
+    for member, data in MEMBERS.items():
+        paths[member] = src / member.replace("/", "_")
+        paths[member].write_bytes(data)
+    out = tmp_path / "p" / name
+    write_bundle(out, paths)
+    assert list(iter_jsonl(out)) == RECORDS
+    with open_member(out, "README.md") as f:
+        assert f.read() == "---\nname: t\n---\n"
+    if bundle_format(out) == "dir":
+        assert (out / "media/img.bin").read_bytes() == b"\x00\x01"
+    if bundle_format(out) != "dir":
+        same = tmp_path / "b" / name
+        write_bundle(same, MEMBERS)
+        assert out.read_bytes() == same.read_bytes()
+
+
+def test_write_bundle_rejects_other_member_types(tmp_path):
+    with pytest.raises(TypeError):
+        write_bundle(tmp_path / "o.zip", {"a.jsonl": "text"})
+
+
+def test_write_bundle_dir_is_atomic_per_file(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    real_replace = os.replace
+    calls = []
+
+    def flaky_replace(src, dst):
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(bundle.os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="disk full"):
+        write_bundle(out, {"a.txt": b"first", "b.txt": b"second"})
+    assert (out / "a.txt").read_bytes() == b"first"
+    assert not (out / "b.txt").exists()
+    assert not [p for p in out.rglob("*") if p.name.startswith(".arkiv-")]
+
+
 class TestReadEdgeCases:
     @pytest.mark.parametrize("name", WRITABLE)
     def test_missing_member_is_file_not_found(self, tmp_path, name):

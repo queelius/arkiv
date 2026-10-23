@@ -485,48 +485,100 @@ def _check_member_name(name: str) -> str:
     return key
 
 
-def write_bundle(path: PathLike, members: Mapping[str, bytes]) -> None:
-    """Write *members* (archive-relative POSIX name -> content) as an arkiv
-    archive at *path*: a directory, or a ``.zip`` / ``.tar.gz`` / ``.tgz``
-    bundle chosen by extension (see :func:`bundle_format`).
+# A member's content: bytes held in memory, or a file streamed from disk (so
+# large media is never read whole).
+Member = Union[bytes, Path]
 
-    Bundles are byte-reproducible: members are written in sorted order with
-    fixed timestamps, modes, and ownership, so exporting identical records
-    twice yields identical files. Parent directories of *path* are created.
-    """
-    path = Path(path)
-    fmt = bundle_format(path)
-    if fmt not in ("dir", "zip", "tar.gz"):
-        raise ValueError(f"write_bundle: cannot write a bundle as {fmt!r}: {path!s}")
-    unique: Dict[str, bytes] = {}
+
+@contextmanager
+def _member_source(data: Member) -> Iterator[Tuple[IO[bytes], int]]:
+    """Open a member's content for reading: ``(stream, size in bytes)``."""
+    if isinstance(data, Path):
+        with open(data, "rb") as src:
+            yield src, os.fstat(src.fileno()).st_size
+    else:
+        yield io.BytesIO(data), len(data)
+
+
+def _normalized_members(members: Mapping[str, Member]) -> Dict[str, Member]:
+    """*members* keyed by normalized name, after the checks every writer
+    applies: names unpack would refuse, names that collide after
+    normalization (:func:`_collision_key`), and content that is neither
+    bytes nor a :class:`~pathlib.Path`."""
+    unique: Dict[str, Member] = {}
     seen: Set[str] = set()
     for n, data in members.items():
         key = _check_member_name(n)
         if _collision_key(key) in seen:
             raise ValueError(f"duplicate bundle member name after normalization: {n!r}")
+        if not isinstance(data, (bytes, Path)):
+            raise TypeError(
+                f"bundle member {n!r} must be bytes or a Path, not {type(data).__name__}"
+            )
         seen.add(_collision_key(key))
         unique[key] = data
-    named = sorted(unique.items())
+    return unique
+
+
+def _write_packed(tmp: Path, fmt: str, named: Iterable[Tuple[str, Member]]) -> None:
+    """Write *named* members, in the order given, as a ``zip`` or ``tar.gz``
+    file at *tmp*, streaming each one. Member metadata is fixed, so the
+    bytes depend only on the names and contents."""
+    if fmt == "zip":
+        with zipfile.ZipFile(tmp, "w") as zf:
+            for name, data in named:
+                with _member_source(data) as (src, size):
+                    info = _zip_info(name)
+                    # zipfile streams a member of unknown size as non-zip64;
+                    # declaring it up front lets it switch to zip64 over 2 GiB.
+                    info.file_size = size
+                    with zf.open(info, "w") as dst:
+                        shutil.copyfileobj(src, dst)
+    else:
+        with _open_tar_gz_for_write(tmp) as tf:
+            for name, data in named:
+                with _member_source(data) as (src, size):
+                    tf.addfile(_tar_info(name, size), src)
+
+
+def write_bundle(path: PathLike, members: Mapping[str, Member]) -> None:
+    """Write *members* (archive-relative POSIX name -> content) as an arkiv
+    archive at *path*: a directory, or a ``.zip`` / ``.tar.gz`` / ``.tgz``
+    bundle chosen by extension (see :func:`bundle_format`).
+
+    A member's content is ``bytes``, or a :class:`~pathlib.Path` whose file
+    is streamed in, never read whole. Bundles are byte-reproducible: members
+    are written in sorted order with fixed timestamps, modes, and ownership,
+    so exporting identical records twice yields identical files, whichever
+    form each member's content took. A bundle is written atomically; in the
+    directory form each file is replaced atomically (:func:`_atomic_replace`),
+    so a failure leaves every file either old or new, never partial. Parent
+    directories of *path* are created.
+    """
+    path = Path(path)
+    fmt = bundle_format(path)
+    if fmt not in ("dir", "zip", "tar.gz"):
+        raise ValueError(f"write_bundle: cannot write a bundle as {fmt!r}: {path!s}")
+    named = sorted(_normalized_members(members).items())
     if fmt == "dir":
-        for name, data in named:
+        for name, _ in named:
             dest = path / name
             # Never write through a symlink: an existing link at the member
             # path, or a linked parent directory, could point outside *path*.
             if dest.is_symlink() or not _within(dest, path):
-                raise ValueError(f"write_bundle: {name!r} would be written outside {path!s}")
+                raise ValueError(
+                    f"write_bundle: {name!r} would be written outside {path!s}"
+                )
+        for name, data in named:
+            dest = path / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
+            with _member_source(data) as (src, _), _atomic_replace(dest) as tmp:
+                with open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with _atomic_replace(path, "." + fmt) as tmp:
-        if fmt == "zip":
-            with zipfile.ZipFile(tmp, "w") as zf:
-                for name, data in named:
-                    zf.writestr(_zip_info(name), data)
-        else:
-            with _open_tar_gz_for_write(tmp) as tf:
-                for name, data in named:
-                    tf.addfile(_tar_info(name, len(data)), io.BytesIO(data))
+        _write_packed(tmp, fmt, named)
 
 
 def records_to_jsonl(records: Iterable[Mapping[str, Any]]) -> bytes:
@@ -709,25 +761,8 @@ def pack_bundle(directory: PathLike, output: PathLike) -> None:
     if not directory.is_dir():
         raise NotADirectoryError(str(directory))
 
-    def _members():
-        for rel, p in iter_source_files(directory):
-            yield p, rel
-
     with _atomic_replace(output, "." + fmt) as tmp:
-        if fmt == "zip":
-            with zipfile.ZipFile(tmp, "w") as zf:
-                for p, arcname in _members():
-                    info = _zip_info(arcname)
-                    # zipfile streams a member of unknown size as non-zip64;
-                    # declaring it up front lets it switch to zip64 over 2 GiB.
-                    info.file_size = p.stat().st_size
-                    with open(p, "rb") as src, zf.open(info, "w") as dst:
-                        shutil.copyfileobj(src, dst)
-        else:  # tar.gz
-            with _open_tar_gz_for_write(tmp) as tf:
-                for p, arcname in _members():
-                    with open(p, "rb") as src:
-                        tf.addfile(_tar_info(arcname, p.stat().st_size), src)
+        _write_packed(tmp, fmt, iter_source_files(directory))
 
 
 # Bundles may come from untrusted sources, so extraction is bounded to

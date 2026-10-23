@@ -270,3 +270,28 @@ class TestRenderHeading:
         md = render_schema_summary(schemas)
         assert "## Collections" not in md
         assert "| books |" in md
+
+
+class TestRenderSchemaDetails:
+    def schema(self, key):
+        return CollectionSchema(
+            record_count=1, metadata_keys={key: SchemaEntry(type="string", count=1)}
+        )
+
+    def test_one_collection_is_render_schema_detail(self):
+        from arkiv.render import render_schema_details
+
+        s = self.schema("k")
+        assert render_schema_details({"a": s}) == render_schema_detail(
+            s, heading="## Metadata Keys"
+        )
+
+    def test_several_collections_share_one_sentinel_pair(self):
+        from arkiv.render import render_schema_details
+
+        block = render_schema_details({"a": self.schema("x"), "b": self.schema("y")})
+        assert block.count(BEGIN) == 1 and block.count(END) == 1
+        assert block.index("## Metadata Keys: a") < block.index("## Metadata Keys: b")
+        # Re-injecting replaces the whole block.
+        body = inject_schema_block("Prose.\n", block)
+        assert inject_schema_block(body, block) == body

@@ -1,7 +1,7 @@
 """Schema-to-markdown rendering with sentinel-based injection."""
 
 import re
-from typing import Dict, Optional
+from typing import Dict, List, Mapping, Optional
 
 from .schema import CollectionSchema, SchemaEntry
 
@@ -46,22 +46,13 @@ def render_schema_summary(
     return "\n".join(lines) + "\n"
 
 
-def render_schema_detail(
-    schema: CollectionSchema,
-    heading: Optional[str] = None,
-) -> str:
-    """Render a detailed table of metadata keys for one collection.
-
-    Includes a Description column only if any key has a description.
-    Returns markdown wrapped in sentinel comments. If `heading` is provided,
-    it is inserted as a markdown heading between the opening sentinel and
-    the table.
-    """
+def _detail_lines(schema: CollectionSchema, heading: Optional[str]) -> List[str]:
+    """The lines of one collection's key table, without the sentinels."""
     has_description = any(
         e.description is not None for e in schema.metadata_keys.values()
     )
 
-    lines = [BEGIN_SENTINEL]
+    lines = []
     if heading:
         lines.append(heading)
         lines.append("")
@@ -76,12 +67,50 @@ def render_schema_detail(
         values_str = _format_values(entry)
         if has_description:
             desc = entry.description or ""
-            lines.append(f"| {key} | {entry.type} | {entry.count} | {values_str} | {desc} |")
+            lines.append(
+                f"| {key} | {entry.type} | {entry.count} | {values_str} | {desc} |"
+            )
         else:
             lines.append(f"| {key} | {entry.type} | {entry.count} | {values_str} |")
+    return lines
 
-    lines.append(END_SENTINEL)
-    return "\n".join(lines) + "\n"
+
+def _sentinel_block(lines: List[str]) -> str:
+    return "\n".join([BEGIN_SENTINEL, *lines, END_SENTINEL]) + "\n"
+
+
+def render_schema_detail(
+    schema: CollectionSchema,
+    heading: Optional[str] = None,
+) -> str:
+    """Render a detailed table of metadata keys for one collection.
+
+    Includes a Description column only if any key has a description.
+    Returns markdown wrapped in sentinel comments. If `heading` is provided,
+    it is inserted as a markdown heading between the opening sentinel and
+    the table.
+    """
+    return _sentinel_block(_detail_lines(schema, heading))
+
+
+def render_schema_details(
+    schemas: Mapping[str, CollectionSchema], heading: str = "## Metadata Keys"
+) -> str:
+    """The key tables of several collections inside one sentinel pair, as a
+    container README holds them (one pair, so re-injection replaces it all).
+
+    One collection renders exactly as ``render_schema_detail(schema,
+    heading)``; with several, each table is headed ``{heading}: {name}``.
+    """
+    if len(schemas) == 1:
+        (schema,) = schemas.values()
+        return _sentinel_block(_detail_lines(schema, heading))
+    lines: List[str] = []
+    for name, schema in schemas.items():
+        if lines:
+            lines.append("")
+        lines.extend(_detail_lines(schema, f"{heading}: {name}"))
+    return _sentinel_block(lines)
 
 
 def inject_schema_block(body: str, schema_block: str) -> str:

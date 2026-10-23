@@ -3,15 +3,37 @@
 Must not import :mod:`arkiv.database`: the database builds on this module.
 """
 
+import os
 import warnings
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Set
 
-from .bundle import _collision_key, _member_key, _within, safe_relpath
+from . import __version__
+from .bundle import (
+    _MEDIA_TOP,
+    Member,
+    _collision_key,
+    _member_key,
+    _normalized_members,
+    _within,
+    iter_source_files,
+    safe_relpath,
+    write_bundle,
+)
 from .errors import ArkivWarning
-from .readme import Readme, parse_readme
-from .schema import CollectionSchema, load_schema_yaml
+from .readme import Readme, parse_readme, render_readme
+from .record import Record
+from .render import inject_schema_block, render_schema_details, render_schema_summary
+from .schema import (
+    CollectionSchema,
+    FieldEntry,
+    SchemaAccumulator,
+    SchemaEntry,
+    load_schema_yaml,
+    merge_collection,
+    render_schema_yaml,
+)
 
 _UNSAFE_NAMES = (
     {"con", "prn", "aux", "nul"}
@@ -26,6 +48,9 @@ _RESERVED_NAMES = frozenset({"media", "site"})
 # ``arkiv_format`` values a reader accepts (a missing value is accepted too);
 # any other value is read as the newest format, with a warning.
 _READABLE_FORMATS = ("0.2", "0.3")
+
+# The ``arkiv_format`` every writer stamps.
+ARKIV_FORMAT = "0.3"
 
 
 def validate_collection_name(name: object) -> str:
@@ -320,3 +345,453 @@ def discover_layout(root: Path, readme: Optional[Path] = None) -> ArchiveLayout:
         builder.layout.schemas[None] = schemas
     warn_reader_names(c.name for c in builder.layout.collections)
     return builder.layout
+
+
+# -- the member builder (spec sections 1, 2) ----------------------------------
+
+
+@dataclass
+class CollectionSpec:
+    """One collection to write: its records and its curated documentation."""
+
+    name: str
+    path: str  # archive-relative, decision 14
+    records: Iterable[Record]
+    description: Optional[str] = None
+    uri: Optional[str] = None
+    field_docs: Dict[str, str] = field(default_factory=dict)
+    key_docs: Dict[str, SchemaEntry] = field(default_factory=dict)  # curated only
+
+
+@dataclass
+class ArchiveSpec:
+    """Everything :func:`build_members` needs to produce an archive."""
+
+    frontmatter: Dict[str, Any]  # root frontmatter; "contents" is ignored, rebuilt
+    body: str
+    collections: List[CollectionSpec]  # in collection order
+    contents: Optional[List[Any]] = None  # root contents template (decision 5)
+    containers: Dict[str, Optional[Readme]] = field(default_factory=dict)
+    media: Mapping[str, Member] = field(default_factory=dict)  # keys "media/..."
+    forced_layout: bool = False
+
+
+@dataclass
+class BuiltArchive:
+    """The member set of an archive, with what was learned writing it."""
+
+    members: Dict[str, Member]
+    schemas: Dict[str, CollectionSchema]  # in collection order
+    record_counts: Dict[str, int]
+
+
+def _check_collection_path(name: str, raw: object) -> PurePosixPath:
+    """Decision 14: a safe relative path ``<dirs>/<name>.jsonl``, outside the
+    reserved ``media/`` and ``site/`` directories."""
+    try:
+        rel = safe_relpath(raw)
+    except ValueError:
+        raise ValueError(f"collection {name!r}: unsafe path {raw!r}") from None
+    if rel.suffix != ".jsonl" or rel.stem != name:
+        raise ValueError(
+            f"collection {name!r}: path {raw!r} must end in {name + '.jsonl'!r}"
+        )
+    if len(rel.parts) > 1 and _collision_key(rel.parts[0]) in _RESERVED_NAMES:
+        raise ValueError(
+            f"collection {name!r}: path {raw!r} is inside the reserved "
+            f"{rel.parts[0]}/ directory"
+        )
+    return rel
+
+
+def _check_container_dir(raw: object) -> PurePosixPath:
+    try:
+        rel = safe_relpath(raw)
+    except ValueError:
+        raise ValueError(f"unsafe container directory: {raw!r}") from None
+    if _collision_key(rel.parts[0]) in _RESERVED_NAMES:
+        raise ValueError(f"container directory {raw!r} is reserved")
+    return rel
+
+
+def _check_media_key(raw: object) -> None:
+    try:
+        rel = safe_relpath(raw)
+    except ValueError:
+        raise ValueError(f"unsafe media path: {raw!r}") from None
+    if len(rel.parts) < 2 or rel.parts[0] != _MEDIA_TOP:
+        raise ValueError(f"media path must be under {_MEDIA_TOP}/: {raw!r}")
+
+
+def _container_of(path: PurePosixPath, containers: Iterable[str]) -> Optional[str]:
+    """Decision 3: the container whose directory is a proper prefix of
+    ``path`` (the deepest one, if several are), or None for the root."""
+    best: Optional[PurePosixPath] = None
+    for raw in containers:
+        d = PurePosixPath(raw)
+        n = len(d.parts)
+        if n < len(path.parts) and path.parts[:n] == d.parts:
+            if best is None or n > len(best.parts):
+                best = d
+    return None if best is None else best.as_posix()
+
+
+def _entry_path(item: Any) -> Optional[str]:
+    if isinstance(item, dict):
+        path = item.get("path")
+        if isinstance(path, str):
+            return path
+    return None
+
+
+def _merged(old: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
+    """``old`` regenerated from ``new``: keys keep their position, ``old``'s
+    other keys survive, and a ``description`` ``new`` lacks is removed."""
+    out = {}
+    for key, value in old.items():
+        if key in new:
+            out[key] = new[key]
+        elif key != "description":
+            out[key] = value
+    for key, value in new.items():
+        out.setdefault(key, value)
+    return out
+
+
+def merge_contents(
+    template: Optional[List[Any]],
+    collection_entries: List[Dict[str, Any]],
+    container_entries: List[Dict[str, Any]],
+    *,
+    forced: bool,
+) -> List[Any]:
+    """A README's ``contents``: the template merged with what is written
+    (decision 5; the one merge, for root and container READMEs alike).
+
+    ``collection_entries`` are the collections this README lists and
+    ``container_entries`` the containers it lists (``{"path": "dir/"}``),
+    each in collection order. Template entries keep their position:
+
+    - a ``.jsonl`` entry is regenerated from the collection of the same name
+      (its other keys kept) or dropped if that collection is not listed here;
+    - a directory entry naming a listed container (with or without the
+      trailing ``/``) is regenerated the same way;
+    - every other entry is kept verbatim.
+
+    Under a forced layout the template's ``.jsonl`` entries and container
+    entries are dropped, including any entry ending in ``/`` (every directory
+    entry of a stored root README is a container), and only its other
+    entries are kept. Collections, then containers, not yet placed are
+    appended in the order given.
+    """
+    if template is not None and not isinstance(template, list):
+        raise ValueError(
+            f"contents must be a list, not {type(template).__name__}: {template!r}"
+        )
+    collections = {PurePosixPath(e["path"]).stem: dict(e) for e in collection_entries}
+    containers = {_member_key(e["path"]): dict(e) for e in container_entries}
+    placed: Set[str] = set()
+    placed_dirs: Set[str] = set()
+    out: List[Any] = []
+    for item in template or []:
+        path = _entry_path(item)
+        if path is not None:
+            key = _member_key(path)
+            if key.endswith(".jsonl") and not path.endswith("/"):
+                name = PurePosixPath(key).stem
+                if not forced and name in collections and name not in placed:
+                    out.append(_merged(item, collections[name]))
+                    placed.add(name)
+                continue
+            if key in containers or (forced and path.endswith("/")):
+                if not forced and key not in placed_dirs:
+                    out.append(_merged(item, containers[key]))
+                    placed_dirs.add(key)
+                continue
+        out.append(item)
+    out.extend(e for name, e in collections.items() if name not in placed)
+    out.extend(e for key, e in containers.items() if key not in placed_dirs)
+    return out
+
+
+def _stamped(frontmatter: Mapping[str, Any], contents: List[Any]) -> Dict[str, Any]:
+    """``frontmatter`` with arkiv's keys set, each in place if present, else
+    appended in the order ``arkiv_format``, ``contents``, ``arkiv_writer``."""
+    out = dict(frontmatter)
+    out["arkiv_format"] = ARKIV_FORMAT
+    out["contents"] = contents
+    out["arkiv_writer"] = f"arkiv {__version__}"
+    return out
+
+
+def _collection_entry(path: str, schema: CollectionSchema) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {"path": path}
+    if schema.description:
+        entry["description"] = schema.description
+    return entry
+
+
+def _container_entry(directory: str, readme: Optional[Readme]) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {"path": f"{directory}/"}
+    description = readme.frontmatter.get("description") if readme else None
+    if isinstance(description, str):
+        entry["description"] = description
+    return entry
+
+
+def _curated(spec: CollectionSpec) -> CollectionSchema:
+    return CollectionSchema(
+        description=spec.description,
+        uri=spec.uri,
+        fields={n: FieldEntry(description=d) for n, d in spec.field_docs.items()},
+        metadata_keys=dict(spec.key_docs),
+    )
+
+
+def _write_jsonl(spec: CollectionSpec, out: Path) -> CollectionSchema:
+    """Stream ``spec.records`` once into ``out``, discovering the schema in
+    the same pass."""
+    acc = SchemaAccumulator()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "wb") as f:
+        for record in spec.records:
+            f.write(record.to_json().encode("utf-8") + b"\n")
+            acc.add(record)
+    return merge_collection(acc.result(), _curated(spec))
+
+
+def build_members(spec: ArchiveSpec, stage_dir: Path) -> BuiltArchive:
+    """The one member builder, shared by ``write_archive`` and
+    ``Database.export`` (spec section 1).
+
+    Validates everything first (collection names and paths, container
+    directories, media keys, member names), raising ``ValueError`` before
+    anything is written. Then streams each collection's records once into
+    ``stage_dir / path``, feeding schema discovery as it goes, and renders
+    the root README and ``schema.yaml`` and those of every container that
+    has a README template. JSONL members are :class:`~pathlib.Path` objects
+    under ``stage_dir``; media members are passed through as given.
+
+    The README frontmatter is ``spec.frontmatter`` with ``arkiv_format``,
+    ``contents`` (from :func:`merge_contents`) and ``arkiv_writer`` set.
+    ``generator``, ``datetime`` and any opening paragraph are the caller's.
+    A container's ``record_count`` is dropped (decision 6). A container whose
+    template is ``None`` has no README (decision 2): it is listed in the root
+    ``contents`` and its collections, which must sit directly in it, are
+    found by the directory scan on import.
+    """
+    stage_dir = Path(stage_dir)
+    collections = spec.collections
+    for c in collections:
+        validate_collection_name(c.name)
+    check_writer_names(c.name for c in collections)
+    for directory in spec.containers:
+        _check_container_dir(directory)
+    placement: Dict[str, Optional[str]] = {}
+    for c in collections:
+        rel = _check_collection_path(c.name, c.path)
+        container = _container_of(rel, spec.containers)
+        if container is not None and spec.containers[container] is None:
+            if rel.parent.as_posix() != container:
+                raise ValueError(
+                    f"collection {c.name!r} at {c.path!r} is below {container}/, "
+                    "which has no README, so it would not be found on import"
+                )
+        placement[c.name] = container
+    for key in spec.media:
+        _check_media_key(key)
+    written = [d for d, readme in spec.containers.items() if readme is not None]
+    planned: Dict[str, Member] = {c.path: b"" for c in collections}
+    for prefix in ["", *(f"{d}/" for d in written)]:
+        planned[f"{prefix}README.md"] = b""
+        planned[f"{prefix}schema.yaml"] = b""
+    planned.update(spec.media)
+    _normalized_members(planned)  # names and content types, before writing
+
+    members: Dict[str, Member] = {}
+    schemas: Dict[str, CollectionSchema] = {}
+    counts: Dict[str, int] = {}
+    for c in collections:
+        out = stage_dir / c.path
+        schemas[c.name] = _write_jsonl(c, out)
+        counts[c.name] = schemas[c.name].record_count
+        members[c.path] = out
+
+    # Containers in collection order (each at its first collection), then
+    # any that hold none, in the order given.
+    order: List[str] = [d for d in placement.values() if d is not None]
+    order.extend(spec.containers)
+    container_dirs = list(dict.fromkeys(order))
+    root_contents = merge_contents(
+        spec.contents,
+        [
+            _collection_entry(c.path, schemas[c.name])
+            for c in collections
+            if placement[c.name] is None
+        ],
+        [_container_entry(d, spec.containers[d]) for d in container_dirs],
+        forced=spec.forced_layout,
+    )
+    root = Readme(
+        _stamped(spec.frontmatter, root_contents),
+        inject_schema_block(
+            spec.body, render_schema_summary(schemas, heading="## Collections")
+        ),
+    )
+    members["README.md"] = render_readme(root).encode("utf-8")
+    members["schema.yaml"] = render_schema_yaml(schemas).encode("utf-8")
+
+    for d, template in spec.containers.items():
+        if template is None:
+            continue
+        inside = [c for c in collections if placement[c.name] == d]
+        own = {c.name: schemas[c.name] for c in inside}
+        frontmatter = dict(template.frontmatter)
+        frontmatter.pop("record_count", None)  # live data, kept in schema.yaml
+        contents = merge_contents(
+            template.frontmatter.get("contents"),
+            [
+                _collection_entry(
+                    PurePosixPath(c.path).relative_to(d).as_posix(), schemas[c.name]
+                )
+                for c in inside
+            ],
+            [],
+            forced=spec.forced_layout,
+        )
+        readme = Readme(
+            _stamped(frontmatter, contents),
+            inject_schema_block(template.body, render_schema_details(own)),
+        )
+        members[f"{d}/README.md"] = render_readme(readme).encode("utf-8")
+        members[f"{d}/schema.yaml"] = render_schema_yaml(own).encode("utf-8")
+
+    members.update(spec.media)
+    return BuiltArchive(members=members, schemas=schemas, record_counts=counts)
+
+
+# -- re-export into an existing directory (spec section 2) --------------------
+
+
+@dataclass
+class StalePaths:
+    """What a re-export removes from the directory it writes over."""
+
+    files: List[str]  # previous collection JSONL and media files not in the new set
+    containers: List[str]  # previous container dirs no longer written (decision 8)
+
+
+def _member_dirs(names: Iterable[str]) -> Set[str]:
+    """Every directory that holds a member, at any depth."""
+    dirs: Set[str] = set()
+    for name in names:
+        parts = PurePosixPath(_member_key(name)).parts
+        for i in range(1, len(parts)):
+            dirs.add("/".join(parts[:i]))
+    return dirs
+
+
+def stale_paths(target: Path, members: Mapping[str, Member]) -> StalePaths:
+    """What writing ``members`` over ``target`` leaves stale.
+
+    Only an existing arkiv archive is pruned: without ``target/README.md``
+    nothing is stale (decision 7). Otherwise the stale files are the
+    previous collection files (by :func:`discover_layout`) and the files
+    under ``media/`` that are not members, and the stale containers are the
+    previous container directories that hold no member. Every other file
+    (a listed ``notes.pdf``, ``FIXITY.sha256``, ``site/``) is user data and
+    never stale. An existing README that cannot be read raises
+    ``ValueError``: pruning blind could leave a stale collection behind.
+    """
+    target = Path(target)
+    if not (target / "README.md").is_file():
+        return StalePaths(files=[], containers=[])
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            layout = discover_layout(target)
+    except ValueError as e:
+        raise ValueError(
+            f"the existing archive at {target} cannot be read to re-export "
+            f"over it: {e}"
+        ) from e
+    new = {_member_key(n) for n in members}
+    files = [c.path for c in layout.collections if c.path not in new]
+    media = target / _MEDIA_TOP
+    if media.is_dir() and not media.is_symlink() and _within(media, target):
+        for rel, _ in iter_source_files(media):
+            name = f"{_MEDIA_TOP}/{rel}"
+            if name not in new:
+                files.append(name)
+    used = _member_dirs(new)
+    containers = [d for d in layout.containers if d not in used]
+    return StalePaths(files=list(dict.fromkeys(files)), containers=containers)
+
+
+# What arkiv itself writes into a container directory (decision 8).
+_CONTAINER_FILES = frozenset({"README.md", "schema.yaml"})
+
+
+def _plain_path(target: Path, rel: str) -> Optional[Path]:
+    """``target / rel`` if no component below ``target`` is a symlink and it
+    stays inside ``target``; else None, so nothing is deleted through a
+    link."""
+    path = target
+    for part in PurePosixPath(rel).parts:
+        path = path / part
+        if path.is_symlink():
+            return None
+    return path if _within(path, target) else None
+
+
+def _remove_empty_dirs(target: Path, parts: Iterable[str]) -> None:
+    """Remove ``target/<parts>`` and then its parents while they are empty,
+    stopping at (and never removing) ``target``."""
+    parts = tuple(parts)
+    for i in range(len(parts), 0, -1):
+        directory = target.joinpath(*parts[:i])
+        if directory.is_symlink():
+            return
+        try:
+            os.rmdir(directory)
+        except OSError:  # not empty, or not there
+            return
+
+
+def write_directory(
+    target: Path, members: Mapping[str, Member], stale: StalePaths
+) -> None:
+    """Write ``members`` into the directory ``target`` and prune ``stale``.
+
+    Each member is replaced atomically (:func:`write_bundle`). Then the
+    stale files are deleted and directories left empty by that removed,
+    stopping at ``target``. Last, a stale container loses its ``README.md``
+    and ``schema.yaml`` only if nothing else is left in it (decision 8),
+    since otherwise they may describe user files. Nothing outside
+    ``target`` is touched and no symlink is followed; a stale path that is
+    not a safe relative path raises ``ValueError`` before anything is
+    written.
+    """
+    target = Path(target)
+    for rel in [*stale.files, *stale.containers]:
+        try:
+            safe_relpath(rel)
+        except ValueError:
+            raise ValueError(f"unsafe stale path: {rel!r}") from None
+    write_bundle(target, members)
+    for rel in stale.files:
+        path = _plain_path(target, rel)
+        if path is not None and path.is_file():
+            path.unlink()
+            _remove_empty_dirs(target, PurePosixPath(rel).parts[:-1])
+    for rel in stale.containers:
+        directory = _plain_path(target, rel)
+        if directory is None or not directory.is_dir():
+            continue
+        entries = list(directory.iterdir())
+        if not {p.name for p in entries} <= _CONTAINER_FILES:
+            continue
+        for path in entries:
+            if not path.is_symlink() and path.is_file():
+                path.unlink()
+        _remove_empty_dirs(target, PurePosixPath(rel).parts)

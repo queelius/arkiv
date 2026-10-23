@@ -407,11 +407,13 @@ def _render_collection(schema: CollectionSchema) -> Dict[str, Any]:
     if _has_text(schema.uri):
         out["uri"] = schema.uri
     out["record_count"] = schema.record_count
-    fields = {
-        name: _render_field(entry)
-        for name, entry in schema.fields.items()
-        if entry.count > 0 or _has_text(entry.description)
-    }
+    # Record field order, whatever order the fields were collected in, so
+    # the same schema always renders the same bytes.
+    fields = {}
+    for name in _STRING_FIELDS:
+        entry = schema.fields.get(name)
+        if entry is not None and (entry.count > 0 or _has_text(entry.description)):
+            fields[name] = _render_field(entry)
     if fields:
         out["fields"] = fields
     out["metadata_keys"] = {
