@@ -440,6 +440,154 @@ def test_reexport_keeps_user_files(tmp_path):
     assert not [p for p in src.iterdir() if p.name.startswith(".arkiv-")]
 
 
+def _rewrite_readme(root, edit):
+    fm, body = readme(root)
+    edit(fm)
+    (Path(root) / "README.md").write_text(
+        "---\n" + yaml.safe_dump(fm, sort_keys=False) + "---\n" + body, "utf-8"
+    )
+
+
+def test_reexport_refuses_to_delete_a_hand_added_collection(tmp_path):
+    # Final review F1: the --writable workflow. A collection file added to
+    # the directory by hand (and listed) after the last convert is not in
+    # the database; exporting over the directory must not delete it.
+    src = tmp_path / "src"
+    write_archive(
+        src,
+        {"notes": [{"content": "x"}]},
+        name="B",
+        description="d",
+        generator="g",
+        datetime=STAMP,
+    )
+    db_path = to_db(src, src / "arkiv.db")
+    db = Database(db_path)
+    db.insert_record("notes", "written via mcp")
+    db.close()
+    (src / "journal.jsonl").write_text('{"content": "my diary"}\n')
+    _rewrite_readme(src, lambda fm: fm["contents"].append({"path": "journal.jsonl"}))
+    before = tree_bytes(src)
+    del before["arkiv.db"]
+    with pytest.raises(ValueError) as exc:
+        export(db_path, src)
+    message = str(exc.value)
+    assert "journal.jsonl" in message
+    assert "convert" in message
+    after = tree_bytes(src)
+    del after["arkiv.db"]
+    assert after == before
+    assert not [p for p in src.rglob("*") if p.name.startswith(".arkiv-")]
+
+
+def test_reexport_refuses_to_delete_a_container_readme_it_never_saw(tmp_path):
+    # Final review F1: a stale container's README.md and schema.yaml are
+    # deleted when nothing else is left in it, so they are guarded too.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "README.md").write_text(
+        "---\ncontents:\n- path: a.jsonl\n- path: gone/\n---\nProse.\n"
+    )
+    (src / "a.jsonl").write_text('{"content": "a"}\n')
+    (src / "gone").mkdir()
+    (src / "gone" / "README.md").write_text("---\ncontents: []\n---\nMine.\n")
+    (src / "gone" / "schema.yaml").write_text("{}\n")
+    db_path = to_db(src, tmp_path / "g.db", fingerprint=False)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("DELETE FROM _readmes WHERE dir = 'gone'")
+    conn.commit()
+    conn.close()
+    before = tree_bytes(src)
+    with pytest.raises(ValueError) as exc:
+        export(db_path, src)
+    assert "gone/README.md" in str(exc.value)
+    assert "gone/schema.yaml" in str(exc.value)
+    assert tree_bytes(src) == before
+    # With a matching fingerprint the same export prunes the container.
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT OR REPLACE INTO _metadata VALUES ('source_fingerprint', ?)",
+        (arkiv.database._source_fingerprint(src),),
+    )
+    conn.commit()
+    conn.close()
+    export(db_path, src)
+    assert not (src / "gone").exists()
+
+
+def _as_v04(db_path):
+    """Drop the tables 0.4 did not have, keeping everything else."""
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("DROP TABLE _collections")
+    conn.execute("DROP TABLE _readmes")
+    conn.commit()
+    conn.close()
+
+
+def _nested_source(tmp_path):
+    src = tmp_path / "src"
+    (src / "mail").mkdir(parents=True)
+    (src / "README.md").write_text(
+        "---\nname: Old\ncontents:\n- path: mail/\n- path: notes.jsonl\n---\n"
+        "Prose.\n"
+    )
+    (src / "notes.jsonl").write_text('{"content": "n"}\n')
+    (src / "mail" / "README.md").write_text(
+        "---\nname: mail\ncontents:\n- path: email.jsonl\n---\nMail prose.\n"
+    )
+    (src / "mail" / "email.jsonl").write_text('{"content": "hi"}\n')
+    return src
+
+
+def test_v04_db_refuses_to_flatten_its_nested_source(tmp_path):
+    # Final review F3: a database with no stored layout (0.4) cannot place
+    # mail/email.jsonl, so the default-layout export would move it to the
+    # root and delete mail/README.md. It refuses instead.
+    src = _nested_source(tmp_path)
+    db_path = to_db(src, tmp_path / "old.db")
+    _as_v04(db_path)
+    before = tree_bytes(src)
+    with pytest.raises(ValueError) as exc:
+        export(db_path, src)
+    message = str(exc.value)
+    assert "mail/email.jsonl" in message
+    assert "--flat" in message and "--nested" in message
+    assert f"arkiv convert {src}" in message
+    assert tree_bytes(src) == before
+    assert not [p for p in src.rglob("*") if p.name.startswith(".arkiv-")]
+
+
+def test_v04_db_with_an_explicit_layout_exports_over_its_source(tmp_path):
+    # Final review F3: an explicit layout is the user's choice; the F1
+    # fingerprint guard still applies, and here the directory is in sync.
+    src = _nested_source(tmp_path)
+    db_path = to_db(src, tmp_path / "old.db")
+    _as_v04(db_path)
+    export(db_path, src, nested=False)
+    assert lines(src / "email.jsonl") == [{"content": "hi"}]
+    assert not (src / "mail" / "email.jsonl").exists()
+    assert not (src / "mail").exists()
+
+
+def test_v04_db_exports_over_its_flat_source(tmp_path):
+    # Final review F3: nothing moves or is deleted, so nothing is refused.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "README.md").write_text("---\ncontents:\n- path: a.jsonl\n---\n")
+    (src / "a.jsonl").write_text('{"content": "a"}\n')
+    db_path = to_db(src, tmp_path / "old.db")
+    _as_v04(db_path)
+    db = Database(db_path)
+    db.insert_record("a", "b")
+    db.close()
+    # The writable open re-created the tables, empty: still no stored layout.
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM _collections").fetchone()[0] == 0
+    conn.close()
+    export(db_path, src)
+    assert [r["content"] for r in lines(src / "a.jsonl")] == ["a", "b"]
+
+
 def test_since_until_skips_empty_and_counts_filtered(tmp_path):
     src = tmp_path / "src"
     src.mkdir()

@@ -830,6 +830,43 @@ def _remove_empty_dirs(target: Path, parts: Iterable[str]) -> None:
             return
 
 
+def _emptied_container_files(directory: Path, gone: Set[str]) -> List[Path]:
+    """Decision 8: the ``README.md`` and ``schema.yaml`` of a stale container
+    if nothing else is left in it once the entries named in ``gone`` are
+    removed, else none (they may describe user files). A subdirectory always
+    counts as left, so this never claims more than is deleted."""
+    entries = [p for p in directory.iterdir() if p.name not in gone]
+    if not {p.name for p in entries} <= _CONTAINER_FILES:
+        return []
+    return [p for p in entries if not p.is_symlink() and p.is_file()]
+
+
+def planned_deletions(target: Path, stale: StalePaths) -> List[str]:
+    """The files :func:`write_directory` deletes from ``target`` for
+    ``stale``, as archive-relative paths, computed before anything is
+    written: the stale files that exist (reached without a symlink), then
+    the ``README.md`` and ``schema.yaml`` of each stale container left with
+    nothing else (decision 8)."""
+    target = Path(target)
+    files: List[str] = []
+    for rel in stale.files:
+        path = _plain_path(target, rel)
+        if path is not None and path.is_file():
+            files.append(rel)
+    out = list(files)
+    for rel in stale.containers:
+        directory = _plain_path(target, rel)
+        if directory is None or not directory.is_dir():
+            continue
+        here = PurePosixPath(rel)
+        gone = {PurePosixPath(f).name for f in files if PurePosixPath(f).parent == here}
+        out.extend(
+            (here / p.name).as_posix()
+            for p in _emptied_container_files(directory, gone)
+        )
+    return out
+
+
 def _check_media_members(target: Path, members: Mapping[str, Member]) -> None:
     """Refuse a ``media/`` member that would land outside ``target/media``
     (through a symlink inside it, or a symlinked ``media/`` itself), where it
@@ -873,12 +910,11 @@ def write_directory(
         directory = _plain_path(target, rel)
         if directory is None or not directory.is_dir():
             continue
-        entries = list(directory.iterdir())
-        if not {p.name for p in entries} <= _CONTAINER_FILES:
+        emptied = _emptied_container_files(directory, set())
+        if not emptied and any(directory.iterdir()):
             continue
-        for path in entries:
-            if not path.is_symlink() and path.is_file():
-                path.unlink()
+        for path in emptied:
+            path.unlink()
         _remove_empty_dirs(target, PurePosixPath(rel).parts)
 
 

@@ -20,6 +20,7 @@ from .archive import (
     _utc_stamp,
     discover_layout,
     plain_paragraph,
+    planned_deletions,
     validate_collection_name,
 )
 from .bundle import (
@@ -1055,7 +1056,10 @@ class Database:
 
         target = Path(output_dir)
         spec = self._archive_spec(target, nested, since, until)
-        write_spec(target, spec, before_write=self._media_prune_guard(target))
+        guard = self._prune_guard(
+            target, stored_layout=bool(self.load_collections()), nested=nested
+        )
+        write_spec(target, spec, before_write=guard)
 
     def _archive_spec(
         self,
@@ -1204,28 +1208,50 @@ class Database:
             media[rel] = content
         return media
 
-    def _media_prune_guard(self, target: Path) -> Callable[[StalePaths], None]:
-        """The pre-write hook of a directory export (spec section 2): pruning
-        ``media/`` deletes files, so it is allowed only when ``target`` is
-        the directory this database last saw (its stored source
-        fingerprint). Otherwise a file put in ``media/`` by hand would be
-        lost; refuse, naming the files. The mirror of
-        :func:`refuse_unexported_writes`."""
+    def _prune_guard(
+        self, target: Path, *, stored_layout: bool, nested: Optional[bool]
+    ) -> Callable[[StalePaths], None]:
+        """The pre-write hook of a directory export (spec section 2).
+
+        Pruning deletes files: stale collection files, media files, and the
+        README.md and schema.yaml of a container left empty
+        (:func:`archive.planned_deletions`). It is allowed only when
+        ``target`` is the directory this database last saw (its stored
+        source fingerprint); otherwise a file added by hand since (a listed
+        ``journal.jsonl``, a file in ``media/``) would be lost, so it
+        refuses, naming the files. The mirror of
+        :func:`refuse_unexported_writes`.
+
+        A database with no stored layout (no ``_collections`` rows: 0.4, or
+        only ``write_record`` collections) cannot tell where its collections
+        lived, so under the default layout (``nested`` None) it refuses to
+        move or delete anything at all, and asks for a rebuild or an
+        explicit layout.
+        """
 
         def guard(stale: StalePaths) -> None:
-            media = [
-                f for f in stale.files if PurePosixPath(f).parts[0] == _MEDIA_DIRNAME
-            ]
-            if not media:
+            stale_any = stale.files or stale.containers
+            if not stored_layout and nested is None and stale_any:
+                moved = [*stale.files, *(f"{d}/" for d in stale.containers)]
+                raise ValueError(
+                    f"{self.path} has no stored layout (it was built by an "
+                    f"older arkiv), so exporting it over {target} would move "
+                    f"or delete {', '.join(moved)}. Rebuild the database from "
+                    f"the directory with this arkiv (`arkiv convert {target} "
+                    f"{self.path}`), or choose a layout explicitly with --flat "
+                    "or --nested (nested=False or nested=True)."
+                )
+            doomed = planned_deletions(target, stale)
+            if not doomed:
                 return
             stored = self.get_metadata_value("source_fingerprint")
             if stored is not None and stored == _source_fingerprint(target):
                 return
             raise ValueError(
-                f"{target} has media files that {self.path} does not hold: "
-                f"{', '.join(media)}. The directory changed since the database "
-                "last saw it, so exporting would delete files it never had. "
-                f"Convert the directory into the database first "
+                f"{target} has files that {self.path} does not hold: "
+                f"{', '.join(doomed)}. The directory is not the one the "
+                "database last saw, so exporting would delete files it never "
+                "had. Convert the directory into the database first "
                 f"(`arkiv convert {target} {self.path}`), or remove the files, "
                 "then export again."
             )

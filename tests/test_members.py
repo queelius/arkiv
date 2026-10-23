@@ -12,6 +12,7 @@ from arkiv.archive import (
     StalePaths,
     build_members,
     merge_contents,
+    planned_deletions,
     stale_paths,
     write_directory,
 )
@@ -451,6 +452,38 @@ def test_write_directory_keeps_container_with_user_files(tmp_path):
         "README.md",
         "prose.md",
         "schema.yaml",
+    ]
+
+
+def test_planned_deletions_are_what_write_directory_deletes(tmp_path):
+    # Final review F1: the export guard names exactly the files the write
+    # deletes, container README and schema.yaml included (decision 8).
+    target = previous_archive(tmp_path / "arch")
+    write(
+        target / "README.md",
+        "---\ncontents:\n- path: a.jsonl\n- path: gone/\n" "- path: kept/\n---\n",
+    )
+    for d in ("gone", "kept"):
+        write(target / d / "README.md", f"---\ncontents:\n- path: {d}.jsonl\n---\n")
+        write(target / d / "schema.yaml", "{}\n")
+        write(target / d / f"{d}.jsonl", "{}\n")
+    write(target / "kept/prose.md", "mine")
+    members = {"README.md": b"---\nname: n\n---\n", "a.jsonl": b"{}\n"}
+    stale = stale_paths(target, members)
+    planned = planned_deletions(target, stale)
+    before = {
+        p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()
+    }
+    write_directory(target, members, stale)
+    after = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
+    assert sorted(planned) == sorted(before - after)
+    assert sorted(planned) == [
+        "gone/README.md",
+        "gone/gone.jsonl",
+        "gone/schema.yaml",
+        "kept/kept.jsonl",
+        "media/old/y.png",
+        "media/x.png",
     ]
 
 
