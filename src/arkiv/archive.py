@@ -641,13 +641,15 @@ def _curated(spec: CollectionSpec) -> CollectionSchema:
 
 def _write_jsonl(spec: CollectionSpec, out: Path) -> CollectionSchema:
     """Stream ``spec.records`` once into ``out``, discovering the schema in
-    the same pass."""
+    the same pass from exactly what is written (``Record.json_safe``: a
+    ``nan`` is described as the string ``"nan"`` the line holds)."""
     acc = SchemaAccumulator()
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "wb") as f:
         for record in spec.records:
-            f.write(record.to_json().encode("utf-8") + b"\n")
-            acc.add(record)
+            safe = record.json_safe()
+            f.write(safe.to_json().encode("utf-8") + b"\n")
+            acc.add(safe)
     return merge_collection(acc.result(), _curated(spec))
 
 

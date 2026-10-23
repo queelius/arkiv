@@ -923,3 +923,39 @@ def test_export_does_not_prune_a_hand_written_readme_dir(tmp_path):
     assert (out / "diary.jsonl").exists()
     assert (out / "media" / "photo.png").exists()
     assert lines(out / "n.jsonl") == [{"content": "x"}]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_schema_is_a_fixed_point_for_non_finite_numbers(tmp_path, value):
+    # Final review F8: discovery sees exactly what the JSONL holds (the
+    # _json_safe string), so the first export already says "nan".
+    src = tmp_path / "src"
+    write_archive(
+        src,
+        {"x": [{"metadata": {"v": value}}]},
+        name="N",
+        description="d",
+        generator="g",
+        datetime=STAMP,
+    )
+    first = convert_convert(src, tmp_path, "a")
+    second = convert_convert(first, tmp_path, "b")
+    assert tree_bytes(first) == tree_bytes(src)
+    assert tree_bytes(second) == tree_bytes(first)
+
+
+def test_schema_is_a_fixed_point_for_a_nan_token_in_jsonl(tmp_path):
+    # Final review F8: a hand-made JSONL with a NaN token (json.loads reads
+    # it) is stored as a float; the first export writes "nan" and must
+    # describe it as the string it wrote.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "x.jsonl").write_text('{"metadata": {"v": NaN}}\n')
+    first = export(to_db(src, tmp_path / "1.db"), tmp_path / "first")
+    second = export(to_db(first, tmp_path / "2.db"), tmp_path / "second")
+    assert (first / "x.jsonl").read_text() == '{"metadata": {"v": "nan"}}\n'
+    keys = yaml.safe_load((first / "schema.yaml").read_text())["x"]["metadata_keys"]
+    assert keys["v"]["type"] == "string"
+    assert keys["v"]["values"] == ["nan"]
+    for name in ("schema.yaml", "README.md", "x.jsonl"):
+        assert (second / name).read_bytes() == (first / name).read_bytes(), name

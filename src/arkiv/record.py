@@ -131,6 +131,13 @@ class Record:
             if getattr(self, f.name) is not None
         }
 
+    def json_safe(self) -> "Record":
+        """This record as its JSON line holds it: the values :meth:`to_json`
+        serializes, with every non-finite float as its string
+        (``_json_safe``). Schema discovery takes this form, so a schema
+        describes exactly what the JSONL holds."""
+        return Record(**_json_safe(self.to_dict()))
+
     def to_json(self) -> str:
         """Serialize to JSON string."""
         return json.dumps(
