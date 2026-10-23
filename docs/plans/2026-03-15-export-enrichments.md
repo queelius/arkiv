@@ -4,7 +4,7 @@
 
 **Goal:** Enrich `arkiv export` with schema-in-README, nested collection directories, and temporal slicing.
 
-**Architecture:** Three composable features added to `Database.export()` and `cmd_export()`. New `render.py` module for markdown rendering. New `timefilter.py` module for ISO 8601 prefix handling. `import_readme()` extended to handle directory entries in `contents`. All features are additive — existing flat export behavior unchanged.
+**Architecture:** Three composable features added to `Database.export()` and `cmd_export()`. New `render.py` module for markdown rendering. New `timefilter.py` module for ISO 8601 prefix handling. `import_readme()` extended to handle directory entries in `contents`. All features are additive -- existing flat export behavior unchanged.
 
 **Tech Stack:** Python 3.8+, sqlite3, pyyaml (existing deps only)
 
@@ -135,7 +135,7 @@ class TestRenderSchemaDetail:
 - [ ] **Step 3: Run tests, verify they fail with `ModuleNotFoundError`**
 
 Run: `pytest tests/test_render.py -v`
-Expected: FAIL — `No module named 'arkiv.render'`
+Expected: FAIL -- `No module named 'arkiv.render'`
 
 - [ ] **Step 4: Implement `render.py`**
 
@@ -327,7 +327,7 @@ class TestSchemaInReadme:
 - [ ] **Step 2: Run tests, verify they fail**
 
 Run: `pytest tests/test_export.py::TestSchemaInReadme -v`
-Expected: FAIL — no sentinel comments in current export output
+Expected: FAIL -- no sentinel comments in current export output
 
 - [ ] **Step 3: Write test for `arkiv_format` in exported frontmatter**
 
@@ -450,7 +450,7 @@ class TestBuildTimeFilter:
 - [ ] **Step 2: Run tests, verify they fail**
 
 Run: `pytest tests/test_timefilter.py -v`
-Expected: FAIL — `No module named 'arkiv.timefilter'`
+Expected: FAIL -- `No module named 'arkiv.timefilter'`
 
 - [ ] **Step 3: Implement `timefilter.py`**
 
@@ -632,7 +632,7 @@ class TestTemporalSlicing:
 - [ ] **Step 2: Run tests, verify they fail**
 
 Run: `pytest tests/test_export.py::TestTemporalSlicing -v`
-Expected: FAIL — `export()` doesn't accept `since`/`until` parameters
+Expected: FAIL -- `export()` doesn't accept `since`/`until` parameters
 
 - [ ] **Step 3: Add `since`/`until` params to `export()` in `database.py`**
 
@@ -643,7 +643,7 @@ Key changes to `export()`:
 2. Build WHERE clause: `time_clause, time_params = build_time_filter(since, until)`
 3. If `time_clause` is non-empty, append it to the records SELECT with `AND`
 4. Use **two-pass schema** when temporal filters are active: after writing JSONL, call `discover_schema()` on the written file, then inject curated descriptions from `_load_schema_descriptions()`. When no temporal filter, continue using existing `get_schema()` from `_schema` table (preserves current behavior).
-5. After writing all JSONL files, skip collections with `count == 0` — don't add them to `contents` or `schemas`
+5. After writing all JSONL files, skip collections with `count == 0` -- don't add them to `contents` or `schemas`
 
 ```python
 # In the records query:
@@ -868,7 +868,7 @@ class TestNestedExport:
 - [ ] **Step 2: Run tests, verify they fail**
 
 Run: `pytest tests/test_export.py::TestNestedExport -v`
-Expected: FAIL — `export()` doesn't accept `nested` parameter
+Expected: FAIL -- `export()` doesn't accept `nested` parameter
 
 - [ ] **Step 3: Implement nested export in `export()`**
 
@@ -994,7 +994,7 @@ class TestNestedImport:
 - [ ] **Step 2: Run tests, verify they fail**
 
 Run: `pytest tests/test_readme_import.py::TestNestedImport -v`
-Expected: FAIL — `import_readme()` doesn't handle directory paths
+Expected: FAIL -- `import_readme()` doesn't handle directory paths
 
 - [ ] **Step 3: Modify `import_readme()` to handle directory entries**
 
@@ -1050,7 +1050,7 @@ git commit -m "Support nested directory entries in import_readme"
 - [ ] **Step 1: Update SPEC.md design principle #2**
 
 Replace the canonicality language with:
-> **The archive is the source of truth.** arkiv archives exist in two interconvertible forms — a directory (README.md + schema.yaml + *.jsonl) and a database (single SQLite file). Both represent the same data. In normal use they stay in sync via import/export. If they diverge, the directory form is authoritative.
+> **The archive is the source of truth.** arkiv archives exist in two interconvertible forms -- a directory (README.md + schema.yaml + *.jsonl) and a database (single SQLite file). Both represent the same data. In normal use they stay in sync via import/export. If they diverge, the directory form is authoritative.
 
 - [ ] **Step 2: Add `--nested`, `--since`, `--until` to CLI section of SPEC.md**
 
@@ -1082,10 +1082,10 @@ git commit -m "Update SPEC.md and CLAUDE.md for export enrichments"
 
 | Task | Feature | New files | Modified files |
 |------|---------|-----------|----------------|
-| 1 | Schema rendering | `render.py`, `test_render.py` | — |
-| 2 | Schema-in-README wiring | — | `database.py`, `test_export.py` |
-| 3 | ISO prefix + time filter | `timefilter.py`, `test_timefilter.py` | — |
-| 4 | Temporal slicing wiring | — | `database.py`, `cli.py`, `test_export.py` |
-| 5 | Nested export | — | `database.py`, `cli.py`, `test_export.py` |
-| 6 | Nested import roundtrip | — | `database.py`, `test_readme_import.py` |
-| 7 | Spec + doc updates | — | `SPEC.md`, `CLAUDE.md` |
+| 1 | Schema rendering | `render.py`, `test_render.py` | -- |
+| 2 | Schema-in-README wiring | -- | `database.py`, `test_export.py` |
+| 3 | ISO prefix + time filter | `timefilter.py`, `test_timefilter.py` | -- |
+| 4 | Temporal slicing wiring | -- | `database.py`, `cli.py`, `test_export.py` |
+| 5 | Nested export | -- | `database.py`, `cli.py`, `test_export.py` |
+| 6 | Nested import roundtrip | -- | `database.py`, `test_readme_import.py` |
+| 7 | Spec + doc updates | -- | `SPEC.md`, `CLAUDE.md` |

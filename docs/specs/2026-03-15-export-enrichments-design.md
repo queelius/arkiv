@@ -1,4 +1,4 @@
-# arkiv Export Enrichments — Design Spec
+# arkiv Export Enrichments -- Design Spec
 
 **Date:** 2026-03-15
 **Scope:** Sub-project A of the arkiv + longecho evolution
@@ -15,7 +15,7 @@ arkiv archives exist in two forms:
 
 These are losslessly interconvertible. `arkiv import` converts directory → database. `arkiv export` converts database → directory. The MCP server is a read-only access layer over the database form.
 
-Both forms represent the same data. In normal use they stay in sync via import/export. If they diverge (e.g., someone edits a JSONL file without reimporting), the **directory form is authoritative** — it is human-readable, inspectable, and does not require tooling to verify.
+Both forms represent the same data. In normal use they stay in sync via import/export. If they diverge (e.g., someone edits a JSONL file without reimporting), the **directory form is authoritative** -- it is human-readable, inspectable, and does not require tooling to verify.
 
 This design enriches the **directory form** to be more self-describing, more composable with longecho, and more flexible for time-bounded exports.
 
@@ -25,7 +25,7 @@ This design enriches the **directory form** to be more self-describing, more com
 
 ### Summary
 
-`arkiv export` auto-renders a human-readable schema summary in the README body. The archive becomes self-describing without any tooling — a human reading the README understands the data structure.
+`arkiv export` auto-renders a human-readable schema summary in the README body. The archive becomes self-describing without any tooling -- a human reading the README understands the data structure.
 
 ### Behavior
 
@@ -152,7 +152,7 @@ Contains only the single collection's schema. Same format as the full schema.yam
 
 `arkiv import` must handle nested archives. When a `contents` entry's `path` is a directory (or ends with `/`), recurse: look for a README.md in that subdirectory, and import its contents. The per-collection schema.yaml is merged during this recursive import.
 
-Only the **top-level README** is stored in the `_metadata` table. Per-collection READMEs are used only to resolve their `contents` entries during import — they are not stored separately.
+Only the **top-level README** is stored in the `_metadata` table. Per-collection READMEs are used only to resolve their `contents` entries during import -- they are not stored separately.
 
 This is a change to `import_readme()`: currently it only resolves `path` entries as JSONL files relative to the README's directory. The new behavior:
 1. If `path` ends with `/` or resolves to a directory → recurse into it, import its README
@@ -170,7 +170,7 @@ arkiv export archive.db --output ./out/                  # flat (default)
 arkiv export archive.db --output ./out/ --nested         # nested
 ```
 
-No changes to `arkiv import` CLI — it already accepts directories.
+No changes to `arkiv import` CLI -- it already accepts directories.
 
 ---
 
@@ -193,7 +193,7 @@ arkiv export archive.db --output ./out/ --nested --since 2024-01-01
 - Filter by `timestamp` column using SQL string comparison (ISO 8601 sorts lexicographically)
 - `--since` is inclusive: `timestamp >= since_value`
 - `--until` is exclusive of the next period: `--until 2024-12-31` means `timestamp < 2025-01-01`. This ensures records with full timestamps like `2024-12-31T10:30:00Z` are correctly included. Implementation: increment the least-significant component of the ISO 8601 prefix (`2024` → `2025`, `2024-12` → `2025-01`, `2024-12-31` → `2025-01-01`). If the value already contains a `T` (full timestamp), use `<=` directly.
-- Records with `NULL` timestamp always pass (permissive — never exclude data for lacking a timestamp)
+- Records with `NULL` timestamp always pass (permissive -- never exclude data for lacking a timestamp)
 - Accepts any ISO 8601 prefix: `2024`, `2024-01`, `2024-01-15`, `2024-01-15T10:30:00Z`
 - Both flags are optional and independent
 
@@ -251,7 +251,7 @@ Export opens the DB in read-only mode (as today). The two-pass approach means al
 
 ## Format version
 
-The `arkiv_format` field in README frontmatter is set to `"0.2"` on all exports. This is informational — implementations SHOULD NOT reject archives based on version. The format is forward-compatible by convention: unknown frontmatter keys and unknown record fields are preserved, not rejected. Version `"0.2"` indicates support for nested archives and schema-in-README; older implementations that encounter these will degrade gracefully (treating directory `contents` entries as unknown, ignoring sentinel comments in the body).
+The `arkiv_format` field in README frontmatter is set to `"0.2"` on all exports. This is informational -- implementations SHOULD NOT reject archives based on version. The format is forward-compatible by convention: unknown frontmatter keys and unknown record fields are preserved, not rejected. Version `"0.2"` indicates support for nested archives and schema-in-README; older implementations that encounter these will degrade gracefully (treating directory `contents` entries as unknown, ignoring sentinel comments in the body).
 
 ---
 
@@ -259,7 +259,7 @@ The `arkiv_format` field in README frontmatter is set to `"0.2"` on all exports.
 
 SPEC.md design principle #2 should be updated from "JSONL is canonical" to:
 
-> **The archive is the source of truth.** arkiv archives exist in two interconvertible forms — a directory (README.md + schema.yaml + *.jsonl) and a database (single SQLite file). Both represent the same data. In normal use they stay in sync via import/export. If they diverge, the directory form is authoritative.
+> **The archive is the source of truth.** arkiv archives exist in two interconvertible forms -- a directory (README.md + schema.yaml + *.jsonl) and a database (single SQLite file). Both represent the same data. In normal use they stay in sync via import/export. If they diverge, the directory form is authoritative.
 
 This preserves a clear conflict-resolution rule while acknowledging that both forms are complete representations.
 
@@ -267,11 +267,11 @@ This preserves a clear conflict-resolution rule while acknowledging that both fo
 
 ## What this does NOT include
 
-- **arkiv merge** (Sub-project B) — separate spec
-- **Multi-DB MCP** (Sub-project C) — separate spec
-- **Embedded SQL in SFA** (Sub-project D) — separate spec, longecho project
-- **Dotted schema paths** (Sub-project E) — separate spec
-- **longecho schema.yaml awareness** — longecho project, no arkiv changes needed
+- **arkiv merge** (Sub-project B) -- separate spec
+- **Multi-DB MCP** (Sub-project C) -- separate spec
+- **Embedded SQL in SFA** (Sub-project D) -- separate spec, longecho project
+- **Dotted schema paths** (Sub-project E) -- separate spec
+- **longecho schema.yaml awareness** -- longecho project, no arkiv changes needed
 
 ---
 

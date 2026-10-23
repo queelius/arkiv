@@ -1,4 +1,4 @@
-# write_record() MCP Tool — Implementation Plan
+# write_record() MCP Tool -- Implementation Plan
 
 **Date:** 2026-03-16
 **Scope:** Add a write path to arkiv's MCP server for eidola memory persistence
@@ -12,8 +12,8 @@
 arkiv's MCP server (`src/arkiv/server.py`) exposes three read-only tools: `get_manifest()`, `get_schema()`, `sql_query()`. The server opens databases with `read_only=True` (`server.py:17`).
 
 eidola's persona directories use two MCP servers:
-- `arkiv` — person's immutable data (must stay read-only)
-- `memory` — simulacrum's mutable experience (needs writes)
+- `arkiv` -- person's immutable data (must stay read-only)
+- `memory` -- simulacrum's mutable experience (needs writes)
 
 The solution: a `--writable` CLI flag that enables `write_record()` on the MCP server. The default remains read-only.
 
@@ -52,23 +52,23 @@ The `arkiv` server stays read-only. The `memory` server accepts writes. This enf
 ### write_record() Tool Spec
 
 **Parameters:**
-- `collection` (string, required) — which collection to write to (e.g., "conversations", "sessions")
-- `content` (string, required) — the record content (text, JSON string, etc.)
-- `mimetype` (string, optional, default: "text/plain") — MIME type of the content
-- `timestamp` (string, optional, default: current UTC ISO 8601) — when this record was created
-- `metadata` (string, optional) — JSON string of metadata key-value pairs
+- `collection` (string, required) -- which collection to write to (e.g., "conversations", "sessions")
+- `content` (string, required) -- the record content (text, JSON string, etc.)
+- `mimetype` (string, optional, default: "text/plain") -- MIME type of the content
+- `timestamp` (string, optional, default: current UTC ISO 8601) -- when this record was created
+- `metadata` (string, optional) -- JSON string of metadata key-value pairs
 
 **Returns:** JSON with the inserted record's `id`, `collection`, and `timestamp`.
 
 **Behavior:**
-- Append semantics (NOT replace — unlike `import_jsonl()` which deletes first)
+- Append semantics (NOT replace -- unlike `import_jsonl()` which deletes first)
 - Single INSERT into `records` table, immediate COMMIT
 - Schema discovery is NOT run per-write (too expensive). Schema updates happen on next `arkiv import` or can be triggered manually.
-- Collection name validated (no SQL injection, no path traversal — reuse `_validate_collection_name()` from `database.py:16-23`)
+- Collection name validated (no SQL injection, no path traversal -- reuse `_validate_collection_name()` from `database.py:16-23`)
 
 ### Why Not Just Use sql_query() for Writes?
 
-`sql_query()` intentionally rejects non-SELECT statements (`database.py:164-165`). This is correct — arbitrary SQL writes would bypass validation and could corrupt the database. `write_record()` provides a safe, structured write path that:
+`sql_query()` intentionally rejects non-SELECT statements (`database.py:164-165`). This is correct -- arbitrary SQL writes would bypass validation and could corrupt the database. `write_record()` provides a safe, structured write path that:
 - Validates input
 - Uses parameterized queries (no injection)
 - Maintains the records table schema
@@ -193,7 +193,7 @@ def run_mcp_server(db_path: str, writable: bool = False):
 
 **File:** `src/arkiv/__init__.py`
 
-No changes needed — `Database.insert_record()` is accessible via the Database class which is already exported.
+No changes needed -- `Database.insert_record()` is accessible via the Database class which is already exported.
 
 ### Step 5: Update SPEC.md
 
@@ -295,5 +295,5 @@ Once arkiv has `write_record()`:
 
 1. Update eidola `.mcp.json` template in SPEC.md and generate skill to use `--writable` flag on memory server
 2. Update generated CLAUDE.md retrieval instructions to include `memory__write_record()` usage
-3. Update generate skill Step 7: no need for `python3 -c "from arkiv import Database..."` — just start the writable server and it auto-creates tables
+3. Update generate skill Step 7: no need for `python3 -c "from arkiv import Database..."` -- just start the writable server and it auto-creates tables
 4. Consider adding conversation logging guidance to the simulacrum's behavioral core (when to write, what metadata to include)

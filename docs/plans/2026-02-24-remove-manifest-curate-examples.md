@@ -157,7 +157,7 @@ In `tests/test_integration.py`:
 **Step 3: Run tests**
 
 Run: `pytest tests/ -q`
-Expected: All pass (count will be lower — we removed ~5 manifest tests)
+Expected: All pass (count will be lower -- we removed ~5 manifest tests)
 
 **Step 4: Commit**
 
@@ -211,7 +211,7 @@ Each record describes a single repository with language, CI status, and other me
 **Step 4: Create examples/repos/schema.yaml**
 
 ```yaml
-# schema.yaml — curated metadata schema for repos archive
+# schema.yaml -- curated metadata schema for repos archive
 repos:
   record_count: 5
   metadata_keys:
@@ -355,4 +355,4 @@ Expected: Clean working tree, all tests pass, no manifest references remain.
 grep -r "manifest" src/ tests/ --include="*.py" -l
 ```
 
-Expected: No files returned (or only comments/docstrings if any remain — clean those up).
+Expected: No files returned (or only comments/docstrings if any remain -- clean those up).
