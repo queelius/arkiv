@@ -538,3 +538,43 @@ def test_collection_docs_are_checked(tmp_path, kw, match):
     with pytest.raises(ValueError, match=match):
         write(tmp_path / "arc", {"c": Collection(records=_never_read(), **kw)})
     assert not (tmp_path / "arc").exists()
+
+
+def test_hand_written_readme_is_not_an_archive_to_prune(tmp_path):
+    # Final review F7: pruning needs a previous arkiv README (one with a
+    # contents key). A hand-written README.md says nothing about which
+    # files are collections, so nothing is deleted.
+    out = tmp_path / "arc"
+    out.mkdir()
+    (out / "README.md").write_text("# My folder\n\nJust notes.\n")
+    (out / "diary.jsonl").write_text('{"content": "mine"}\n')
+    (out / "media").mkdir()
+    (out / "media" / "photo.png").write_bytes(b"png")
+    write(out, {"emails": [{"content": "e"}]})
+    assert (out / "diary.jsonl").read_text() == '{"content": "mine"}\n'
+    assert (out / "media" / "photo.png").read_bytes() == b"png"
+    assert lines(out / "emails.jsonl") == [{"content": "e"}]
+
+
+def test_frontmatter_without_contents_is_not_an_archive_to_prune(tmp_path):
+    out = tmp_path / "arc"
+    out.mkdir()
+    (out / "README.md").write_text("---\nname: Mine\n---\nNotes.\n")
+    (out / "diary.jsonl").write_text('{"content": "mine"}\n')
+    write(out, {"emails": [{"content": "e"}]})
+    assert (out / "diary.jsonl").exists()
+
+
+@pytest.mark.parametrize("where", ["schema.yaml", "emails/schema.yaml"])
+def test_broken_old_schema_does_not_block_its_replacement(tmp_path, where):
+    # Final review F9: pruning needs only the previous collections, so an
+    # unreadable schema.yaml that this write replaces does not stop it.
+    out = tmp_path / "arc"
+    write(out, nested=where != "schema.yaml")
+    (out / where).write_text("key: [unclosed\n")
+    write(out, nested=where != "schema.yaml")
+    assert yaml.safe_load((out / where).read_text())["emails"]["record_count"] == 2
+    # Imports still read the schema, and still report it.
+    (out / where).write_text("key: [unclosed\n")
+    with pytest.raises(ValueError):
+        Database(tmp_path / "a.db").import_directory(out)

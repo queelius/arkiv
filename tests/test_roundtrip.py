@@ -904,3 +904,22 @@ def test_export_refuses_a_stored_contents_path_its_reader_refuses(tmp_path):
     with pytest.raises(ValueError, match="unsafe contents path"):
         export(db_path, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+def test_export_does_not_prune_a_hand_written_readme_dir(tmp_path):
+    # Final review F7, the export half: no contents key, no previous archive.
+    src = tmp_path / "src"
+    write_archive(
+        src, {"n": [{"content": "x"}]}, name="A", description="d", generator="g"
+    )
+    db_path = to_db(src, tmp_path / "a.db", fingerprint=False)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "README.md").write_text("# Mine\n")
+    (out / "diary.jsonl").write_text('{"content": "mine"}\n')
+    (out / "media").mkdir()
+    (out / "media" / "photo.png").write_bytes(b"png")
+    export(db_path, out)
+    assert (out / "diary.jsonl").exists()
+    assert (out / "media" / "photo.png").exists()
+    assert lines(out / "n.jsonl") == [{"content": "x"}]

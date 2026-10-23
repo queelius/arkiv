@@ -272,9 +272,10 @@ def _scanned_jsonl(directory: Path, root: Path) -> List[Path]:
 class _LayoutBuilder:
     """Accumulates collections, refusing a name that appears twice (C10)."""
 
-    def __init__(self, root: Path, readme: Optional[Readme]) -> None:
+    def __init__(self, root: Path, readme: Optional[Readme], schemas: bool) -> None:
         self.layout = ArchiveLayout(root, readme, {}, [], {})
         self._seen: Dict[str, str] = {}
+        self._schemas = schemas
 
     def add(
         self, file: Path, container: Optional[str], item: Optional[Dict[str, Any]]
@@ -329,12 +330,15 @@ class _LayoutBuilder:
                     )
                 elif entry.suffix == ".jsonl" and entry.is_file():
                     self.add(entry, container, item)
-        schemas = _load_schemas(directory, root)
-        if schemas is not None:
-            self.layout.schemas[container] = schemas
+        if self._schemas:
+            schemas = _load_schemas(directory, root)
+            if schemas is not None:
+                self.layout.schemas[container] = schemas
 
 
-def discover_layout(root: Path, readme: Optional[Path] = None) -> ArchiveLayout:
+def discover_layout(
+    root: Path, readme: Optional[Path] = None, *, schemas: bool = True
+) -> ArchiveLayout:
     """The one definition of what a collection is (spec section 4).
 
     - A ``contents`` key in the root README is authoritative: its ``.jsonl``
@@ -352,12 +356,15 @@ def discover_layout(root: Path, readme: Optional[Path] = None) -> ArchiveLayout:
     ``ValueError``. Reserved (``media``, ``site``) and case-colliding names
     are read with a warning, as are an unrecognized ``arkiv_format`` and a
     directory entry inside a container README. ``readme`` defaults to
-    ``root / "README.md"``.
+    ``root / "README.md"``. With ``schemas=False`` no ``schema.yaml`` is
+    read (``ArchiveLayout.schemas`` stays empty): pruning needs only the
+    collections, and an unreadable old schema must not block the write
+    that replaces it.
     """
     root = Path(root)
     readme_path = root / "README.md" if readme is None else Path(readme)
     root_readme = _load_readme(readme_path, root)
-    builder = _LayoutBuilder(root, root_readme)
+    builder = _LayoutBuilder(root, root_readme, schemas)
 
     if root_readme is not None and _has_contents(root_readme):
         for item in _listed_entries(root_readme, readme_path):
@@ -372,9 +379,10 @@ def discover_layout(root: Path, readme: Optional[Path] = None) -> ArchiveLayout:
         for file in _scanned_jsonl(root, root):
             builder.add(file, None, None)
 
-    schemas = _load_schemas(root, root)
-    if schemas is not None:
-        builder.layout.schemas[None] = schemas
+    if schemas:
+        root_schemas = _load_schemas(root, root)
+        if root_schemas is not None:
+            builder.layout.schemas[None] = root_schemas
     warn_reader_names(c.name for c in builder.layout.collections)
     return builder.layout
 
@@ -783,17 +791,23 @@ def _member_dirs(names: Iterable[str]) -> Set[str]:
 
 
 def previous_layout(target: Path) -> Optional[ArchiveLayout]:
-    """The layout of the arkiv archive already at ``target``, or None when it
-    has no ``README.md`` (decision 7: there is nothing to prune). An existing
-    README that cannot be read raises ``ValueError``: pruning blind could
-    leave a stale collection behind."""
+    """The collections and containers of the arkiv archive already at
+    ``target``, or None when there is none to prune: no ``README.md``, or
+    one whose frontmatter has no ``contents`` key (a hand-written README
+    says nothing about which files are collections; decision 7, tightened
+    by final review F7). No ``schema.yaml`` is read (F9). An existing README
+    that cannot be read raises ``ValueError``: pruning blind could leave a
+    stale collection behind."""
     target = Path(target)
-    if not (target / "README.md").is_file():
+    readme_path = target / "README.md"
+    if not readme_path.is_file():
         return None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            return discover_layout(target)
+            if not _has_contents(_load_readme(readme_path, target)):
+                return None
+            return discover_layout(target, schemas=False)
     except ValueError as e:
         raise ValueError(
             f"the existing archive at {target} cannot be read to re-export "
@@ -804,11 +818,13 @@ def previous_layout(target: Path) -> Optional[ArchiveLayout]:
 def stale_paths(target: Path, members: Mapping[str, Member]) -> StalePaths:
     """What writing ``members`` over ``target`` leaves stale.
 
-    Only an existing arkiv archive is pruned: without ``target/README.md``
-    nothing is stale (decision 7). Otherwise the stale files are the
-    previous collection files (by :func:`discover_layout`) and the files
-    under ``media/`` that are not members, and the stale containers are the
-    previous container directories that hold no member. Every other file
+    Only an existing arkiv archive is pruned: without a ``target/README.md``
+    whose frontmatter has a ``contents`` key, nothing is stale (decision 7,
+    tightened by F7; see :func:`previous_layout`). Otherwise the stale files
+    are the previous collection files (by :func:`discover_layout`) and the
+    files under ``media/`` (:func:`~arkiv.bundle.iter_media_files`) that are
+    not members, and the stale containers are the previous container
+    directories that hold no member. Every other file
     (a listed ``notes.pdf``, ``FIXITY.sha256``, ``site/``) is user data and
     never stale. An existing README that cannot be read raises
     ``ValueError`` (see :func:`previous_layout`).
@@ -1220,8 +1236,9 @@ def write_archive(
     :data:`RECOMMENDED_MEDIA_MIMETYPES`; longecho holds the durable list, and
     arkiv does not check.
 
-    Writing over an existing arkiv directory is a re-export: the previous
-    README's collection files that are no longer written are deleted, and
+    Writing over an existing arkiv directory (one whose README frontmatter
+    has a ``contents`` key) is a re-export: the previous README's collection
+    files that are no longer written are deleted, and
     ``media/`` ends up holding exactly ``media``. Every other file
     (``site/``, a listed ``notes.pdf``) is kept. A surviving
     ``FIXITY.sha256`` is now stale; regenerating it is longecho's job.

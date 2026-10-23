@@ -234,6 +234,7 @@ A bundle is the directory form packed as `.zip` (DEFLATE) or `.tar.gz` (also `.t
 Some files in an archive are not records and not written by arkiv. `FIXITY.sha256` at an archive root (from longecho fixity) and a `site/` directory (from a viewer or `longecho build`) are the known ones.
 
 - They are not collections.
+- An existing archive directory is one whose README.md has frontmatter with a `contents` key (even an empty one). A directory with no README.md, or with a hand-written one without `contents`, holds no previous archive: a writer MUST NOT prune it, since nothing says which of its files are collections.
 - A writer that re-exports into an existing archive directory MAY delete the previous collection files it no longer writes (those the previous README listed, or the scan found), and MAY prune `media/` as described above. A previous container that is no longer written MAY lose its README.md and schema.yaml, but only when nothing else is left in it. Directories left empty by this pruning MAY be removed. It MUST NOT delete any other file. `site/`, `FIXITY.sha256`, a listed `notes.pdf`, and unlisted files all survive. A surviving `FIXITY.sha256` is then stale; regenerating it is the fixity tool's job.
 
 ### Merging archives
