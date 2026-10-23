@@ -222,6 +222,55 @@ class TestManifestIdentity:
         assert result["collections"][0]["description"] == "Old notes"
         assert result["collections"][0]["record_count"] == 1
 
+    def test_manifest_old_db_uses_the_export_description_rule(self, tmp_path):
+        """Final review F4b: a listed notes.pdf (same stem) must not hide
+        notes.jsonl's description, and the manifest describes each
+        collection exactly as export does (one rule)."""
+        import sqlite3
+
+        import yaml
+
+        from arkiv.database import Database
+
+        p = tmp_path / "old.db"
+        conn = sqlite3.connect(str(p))
+        conn.executescript(
+            "CREATE TABLE records (id INTEGER PRIMARY KEY, collection TEXT, "
+            "mimetype TEXT, uri TEXT, content TEXT, timestamp TEXT, "
+            "timestamp_original TEXT, metadata JSON);"
+            "CREATE TABLE _schema (collection TEXT, key_path TEXT, type TEXT, "
+            "count INTEGER, sample_values TEXT, description TEXT);"
+            "CREATE TABLE _metadata (key TEXT PRIMARY KEY, value TEXT);"
+        )
+        conn.executemany(
+            "INSERT INTO records (collection, content) VALUES (?, ?)",
+            [("notes", "hi"), ("mail", "m")],
+        )
+        conn.execute(
+            "INSERT INTO _metadata VALUES ('readme_frontmatter', ?)",
+            (
+                "name: Old\ncontents:\n"
+                "- path: notes.jsonl\n  description: Old notes\n"
+                "- path: notes.pdf\n"
+                "- path: mail/\n  description: Old mail\n",
+            ),
+        )
+        conn.commit()
+        conn.close()
+        srv = ArkivServer(db_path=p)
+        manifest = srv.get_manifest()
+        srv.close()
+        described = {c["file"]: c.get("description") for c in manifest["collections"]}
+        assert described == {"mail.jsonl": "Old mail", "notes.jsonl": "Old notes"}
+
+        db = Database(p, read_only=True)
+        db.export(tmp_path / "out")
+        db.close()
+        schema = yaml.safe_load((tmp_path / "out" / "schema.yaml").read_text())
+        assert {f"{n}.jsonl": s.get("description") for n, s in schema.items()} == (
+            described
+        )
+
 
 class TestWritableServer:
     def test_insert_record_via_server(self, tmp_path):

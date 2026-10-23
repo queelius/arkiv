@@ -18,6 +18,9 @@ from .archive import (
     CollectionSpec,
     StalePaths,
     _utc_stamp,
+    check_media_path,
+    collection_path,
+    container_readme,
     discover_layout,
     plain_paragraph,
     planned_deletions,
@@ -29,7 +32,6 @@ from .bundle import (
     is_fingerprinted,
     iter_media_files,
     iter_source_files,
-    safe_relpath,
 )
 from .readme import Readme
 from .record import _STRING_FIELDS, Record, normalize_timestamp, parse_jsonl
@@ -44,12 +46,6 @@ from .schema import (
     merge_schema,
     overlay_curated,
 )
-
-# Conventional subdirectory for binary assets referenced by file://media/...
-# URIs (SPEC 1.2). Its contents are carried through the database form as
-# BLOBs in the _assets table so the two forms stay isomorphic.
-_MEDIA_DIRNAME = "media"
-
 
 def _fingerprinted_files(source: Path) -> Iterator[Any]:
     """Yield ``(relposix, path)`` for each file the freshness checks cover:
@@ -99,21 +95,6 @@ def _source_signature(source: Union[str, Path]) -> str:
     for relposix, size, mtime_ns in sorted(entries):
         h.update(f"{relposix}\0{size}\0{mtime_ns}\n".encode("utf-8"))
     return h.hexdigest()
-
-
-def _is_media_asset_path(rel: Any) -> bool:
-    """True if ``rel`` is a canonical POSIX path naming a file under ``media/``.
-
-    A structural check on the raw string, before any filesystem access: no
-    backslash or NUL, and every component is a plain name (no empty, ``.`` or
-    ``..`` component, so ``media/../x``, ``media//x`` and ``./media/x`` are
-    refused). It must also name at least one file below ``media/``.
-    """
-    try:
-        parts = safe_relpath(rel).parts
-    except ValueError:
-        return False
-    return len(parts) >= 2 and parts[0] == _MEDIA_DIRNAME
 
 
 # Internal call sites keep the old name; the rule itself lives in archive.py.
@@ -179,13 +160,10 @@ def _curated_view(
 def _export_path(row: CollectionRow, nested: Optional[bool]) -> str:
     """Where export writes a collection (spec section 3, "Layout on
     export"): its stored path, or ``<name>.jsonl`` with none; ``nested``
-    True or False forces ``<name>/<name>.jsonl`` or ``<name>.jsonl``."""
-    name = row.name
-    if nested:
-        return f"{name}/{name}.jsonl"
+    True or False forces the layout (:func:`archive.collection_path`)."""
     if nested is None and row.path is not None:
         return row.path
-    return f"{name}.jsonl"
+    return collection_path(row.name, bool(nested))
 
 
 def _listed_description(contents: Any, name: Any) -> Optional[str]:
@@ -199,14 +177,6 @@ def _listed_description(contents: Any, name: Any) -> Optional[str]:
         if isinstance(item, dict) and isinstance(item.get("path"), str):
             by_path.setdefault(item["path"], item.get("description"))
     return _first_text(by_path.get(f"{name}.jsonl"), by_path.get(f"{name}/"))
-
-
-def _generated_readme(row: CollectionRow) -> Readme:
-    """The README of a per-collection container ``nested=True`` creates."""
-    frontmatter: Dict[str, Any] = {"name": row.name}
-    if _has_text(row.description):
-        frontmatter["description"] = row.description
-    return Readme(frontmatter=frontmatter, body="")
 
 
 def _stored_metadata(text: Any, where: str) -> Optional[Dict[str, Any]]:
@@ -546,6 +516,26 @@ class Database:
         ``[]``.
         """
         return self._select_collections("ORDER BY rowid", ())
+
+    def collection_rows(self) -> List[CollectionRow]:
+        """Every collection, in collection order (decision 4): the
+        ``_collections`` rows, then the collections only ``records`` holds
+        (a 0.4 database, or ``write_record``), by name, each described by
+        the stored root ``contents`` entry naming it
+        (:func:`_listed_description`). The one list export and the MCP
+        manifest share."""
+        rows = self.load_collections()
+        known = {row.name for row in rows}
+        stored = self._load_readme_metadata()
+        contents = stored.frontmatter.get("contents") if stored is not None else None
+        rows.extend(
+            CollectionRow(name=r[0], description=_listed_description(contents, r[0]))
+            for r in self.conn.execute(
+                "SELECT DISTINCT collection FROM records ORDER BY collection"
+            )
+            if r[0] not in known
+        )
+        return rows
 
     def _load_collection_row(self, collection: str) -> Optional[CollectionRow]:
         rows = self._select_collections("WHERE collection = ?", (collection,))
@@ -1091,16 +1081,7 @@ class Database:
                 name = target.resolve().name
             body = plain_paragraph(name, str(frontmatter["generator"]))
 
-        rows = self.load_collections()
-        known = {row.name for row in rows}
-        contents = frontmatter.get("contents")
-        rows.extend(
-            CollectionRow(name=r[0], description=_listed_description(contents, r[0]))
-            for r in self.conn.execute(
-                "SELECT DISTINCT collection FROM records ORDER BY collection"
-            )
-            if r[0] not in known
-        )
+        rows = self.collection_rows()
         for row in rows:  # before any path is built from a name, or counted
             validate_collection_name(row.name)
         if time_clause:
@@ -1131,7 +1112,8 @@ class Database:
             containers = stored_readmes
         elif nested:
             containers = {
-                row.name: stored_readmes.get(row.name) or _generated_readme(row)
+                row.name: stored_readmes.get(row.name)
+                or container_readme(row.name, row.description)
                 for row in rows
             }
         else:
@@ -1185,7 +1167,7 @@ class Database:
 
     def _export_media(self) -> Dict[str, Member]:
         """The ``_assets`` rows as ``media/`` members. Each path must be a
-        canonical path under ``media/`` (``_is_media_asset_path``), so a
+        canonical path under ``media/`` (:func:`archive.check_media_path`), so a
         crafted row cannot name ``README.md`` or a JSONL file. A database
         from before the table has no media."""
         try:
@@ -1196,10 +1178,12 @@ class Database:
             return {}
         media: Dict[str, Member] = {}
         for rel, content in rows:
-            if not _is_media_asset_path(rel):
+            try:
+                check_media_path(rel)
+            except ValueError:
                 raise ValueError(
-                    f"unsafe asset path (outside {_MEDIA_DIRNAME}/): {rel!r}"
-                )
+                    f"unsafe asset path (outside media/): {rel!r}"
+                ) from None
             if content is None:
                 content = b""
             if not isinstance(content, bytes):

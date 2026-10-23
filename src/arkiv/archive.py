@@ -452,13 +452,36 @@ def _check_contents_template(contents: object, where: str) -> None:
                 )
 
 
-def _check_media_key(raw: object) -> None:
+def check_media_path(raw: object) -> PurePosixPath:
+    """The one media-path rule: a safe relative path (``safe_relpath``)
+    naming a file below ``media/``. Checked on the raw string, before any
+    filesystem access, so ``media/../x``, ``media//x`` and ``./media/x`` are
+    refused. Raises ``ValueError``; callers may re-raise with their own
+    message."""
     try:
         rel = safe_relpath(raw)
     except ValueError:
         raise ValueError(f"unsafe media path: {raw!r}") from None
     if len(rel.parts) < 2 or rel.parts[0] != _MEDIA_TOP:
         raise ValueError(f"media path must be under {_MEDIA_TOP}/: {raw!r}")
+    return rel
+
+
+def collection_path(name: str, nested: bool) -> str:
+    """Where a forced layout puts a collection: ``<name>/<name>.jsonl``
+    in its own container when ``nested``, else ``<name>.jsonl`` at the root.
+    Shared by ``write_archive`` and ``Database.export``."""
+    return f"{name}/{name}.jsonl" if nested else f"{name}.jsonl"
+
+
+def container_readme(name: str, description: Optional[str]) -> Readme:
+    """The README template of the per-collection container a nested layout
+    creates: the collection's ``name``, and its ``description`` when it has
+    text. Shared by ``write_archive`` and ``Database.export``."""
+    frontmatter: Dict[str, Any] = {"name": name}
+    if isinstance(description, str) and description:
+        frontmatter["description"] = description
+    return Readme(frontmatter=frontmatter, body="")
 
 
 def _container_of(path: PurePosixPath, containers: Iterable[str]) -> Optional[str]:
@@ -646,7 +669,7 @@ def build_members(spec: ArchiveSpec, stage_dir: Path) -> BuiltArchive:
                 )
         placement[c.name] = container
     for key in spec.media:
-        _check_media_key(key)
+        check_media_path(key)
     _check_contents_template(spec.contents, "README")
     for directory, template in spec.containers.items():
         if template is not None:
@@ -1010,17 +1033,10 @@ def _normalized(name: str, records: Iterable[Mapping[str, Any]]) -> Iterator[Rec
         yield parse_record(data)
 
 
-def _container_frontmatter(name: str, coll: Collection) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"name": name}
-    if coll.description:
-        out["description"] = coll.description
-    return out
-
-
 def _collection_spec(name: str, coll: Collection, nested: bool) -> CollectionSpec:
     return CollectionSpec(
         name=name,
-        path=f"{name}/{name}.jsonl" if nested else f"{name}.jsonl",
+        path=collection_path(name, nested),
         records=_normalized(name, coll.records),
         description=coll.description,
         uri=coll.uri,
@@ -1197,7 +1213,7 @@ def write_archive(
         body=body,
         collections=[_collection_spec(n, c, nested) for n, c in docs.items()],
         containers=(
-            {n: Readme(_container_frontmatter(n, c), "") for n, c in docs.items()}
+            {n: container_readme(n, c.description) for n, c in docs.items()}
             if nested
             else {}
         ),

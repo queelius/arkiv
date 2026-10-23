@@ -40,9 +40,11 @@ class ArkivServer:
 
         ``name`` is always present and ``description`` when known (the one
         cascade, ``archive_identity``). Collections follow ``_collections``
-        order, then any others by name; each ``file`` is its stored path. A
-        database without ``_collections`` (0.4, read-only) lists descriptions
-        from the stored root ``contents`` instead.
+        order, then any others by name; each ``file`` is its stored path.
+        The collections and their descriptions are the database's one list,
+        ``Database.collection_rows`` (a collection without a ``_collections``
+        row, as in a 0.4 database, is described from the stored root
+        ``contents``, exactly as export describes it).
         """
         readme = self.db.get_readme()
         name, description = archive_identity(readme, self._dirname)
@@ -50,31 +52,19 @@ class ArkivServer:
         if description:
             result["description"] = description
 
-        fm = readme.frontmatter if readme else {}
-        contents = fm.get("contents")
-        content_desc = {}
-        for item in contents if isinstance(contents, list) else []:
-            if isinstance(item, dict) and isinstance(item.get("path"), str):
-                content_desc[Path(item["path"]).stem] = item.get("description")
-
         counts = {
             cname: data["record_count"]
             for cname, data in self.db.get_info()["collections"].items()
         }
-        rows = {row.name: row for row in self.db.load_collections()}
-        ordered = list(rows) + sorted(set(counts) - set(rows))
-
         collections = []
-        for cname in ordered:
-            row = rows.get(cname)
+        for row in self.db.collection_rows():
             coll: Dict[str, Any] = {
-                "file": (row.path if row and row.path else f"{cname}.jsonl"),
-                "record_count": counts.get(cname, 0),
+                "file": row.path or f"{row.name}.jsonl",
+                "record_count": counts.get(row.name, 0),
             }
-            desc = row.description if row else content_desc.get(cname)
-            if desc:
-                coll["description"] = desc
-            schema = self.db.get_schema(cname)
+            if row.description:
+                coll["description"] = row.description
+            schema = self.db.get_schema(row.name)
             if schema and "metadata_keys" in schema:
                 coll["schema"] = {"metadata_keys": schema["metadata_keys"]}
             collections.append(coll)

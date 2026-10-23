@@ -532,3 +532,32 @@ def test_build_then_write_round_trips_through_discover_layout(tmp_path):
         ("c", "bare/c.jsonl"),
     ]
     assert set(layout.containers) == {"sub", "bare"}
+
+
+@pytest.mark.parametrize(
+    "key, message",
+    [
+        ("media/../x", "unsafe media path"),
+        ("media//x", "unsafe media path"),
+        ("./media/x", "unsafe media path"),
+        ("README.md", "must be under media/"),
+        ("media", "must be under media/"),
+    ],
+)
+def test_one_media_path_rule(tmp_path, key, message):
+    # Final review F4c: build_members and Database.export apply one rule
+    # (archive.check_media_path), each with its own message.
+    import sqlite3
+
+    from arkiv import Database
+
+    with pytest.raises(ValueError, match=message):
+        build(tmp_path, collections=[], media={key: b"x"})
+    db_path = tmp_path / "a.db"
+    Database(db_path).close()
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("INSERT INTO _assets VALUES (?, ?)", (key, b"x"))
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="unsafe asset path"):
+        Database(db_path, read_only=True).export(tmp_path / "out")

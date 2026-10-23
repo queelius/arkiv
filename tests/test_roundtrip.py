@@ -845,3 +845,39 @@ def test_stored_row_keeps_its_own_description(tmp_path):
     conn.close()
     out = export(db_path, tmp_path / "out")
     assert readme(out)[0]["contents"] == [{"path": "a.jsonl"}]
+
+
+def test_generated_container_readme_is_one_rule(tmp_path):
+    # Final review F4a: write_archive(nested=True) and export(nested=True) of
+    # a database with no stored layout build the same container README.
+    ts = "2024-01-01T00:00:00.000000Z"
+    out = tmp_path / "wa"
+    write_archive(
+        out,
+        {
+            "c": Collection(
+                records=[{"mimetype": "text/plain", "content": "x", "timestamp": ts}],
+                description="About c",
+            )
+        },
+        name="N",
+        description="d",
+        generator="g",
+        nested=True,
+        datetime=STAMP,
+    )
+    db_path = tmp_path / "e.db"
+    db = Database(db_path)
+    db.insert_record("c", "x", timestamp=ts)
+    db.conn.execute(
+        "INSERT INTO _collections (collection, description) VALUES ('c', 'About c')"
+    )
+    db.conn.commit()
+    db.close()
+    exported = export(db_path, tmp_path / "ex", nested=True)
+    assert (exported / "c" / "README.md").read_bytes() == (
+        out / "c" / "README.md"
+    ).read_bytes()
+    assert (exported / "c" / "schema.yaml").read_bytes() == (
+        out / "c" / "schema.yaml"
+    ).read_bytes()
