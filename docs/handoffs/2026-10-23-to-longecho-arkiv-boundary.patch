@@ -1,0 +1,58 @@
+Proposed edit to longecho's docs/ideas/arkiv-boundary.md, from arkiv 0.5.0
+(2026-10-23). It brings the shared contract in line with arkiv SPEC.md 4.4,
+as the file asks ("update this file and arkiv's SPEC.md together"). Not
+applied; offered to the longecho author.
+
+Apply from the longecho repository root:
+
+    git apply /path/to/arkiv/docs/handoffs/2026-10-23-to-longecho-arkiv-boundary.patch
+
+--- a/docs/ideas/arkiv-boundary.md
++++ b/docs/ideas/arkiv-boundary.md
+@@ -1,6 +1,6 @@
+ # The arkiv / longecho boundary
+ 
+-**Status:** agreed direction, 2026-10-19. This is the contract both projects hold to. When either side changes something listed here, update this file and arkiv's `SPEC.md` (section 4) together.
++**Status:** agreed direction, 2026-10-19; arkiv's side implemented in arkiv 0.5.0 (2026-10-23). This is the contract both projects hold to. When either side changes something listed here, update this file and arkiv's `SPEC.md` (section 4) together.
+ 
+ ## Two axes
+ 
+@@ -10,7 +10,7 @@
+ 
+ | Concern | Owner | Notes |
+ |---|---|---|
+-| Producing a compliant archive directory (README frontmatter, `schema.yaml`, JSONL, `media/`) | arkiv | One producer function that every exporter calls, so compliance is guaranteed, not hand-assembled per tool. |
++| Producing a compliant archive directory (README frontmatter, `schema.yaml`, JSONL, `media/`) | arkiv | `arkiv.write_archive`, the one producer function every exporter calls, so compliance is guaranteed, not hand-assembled per tool. |
+ | The `schema.yaml` shape | arkiv | Normative in arkiv `SPEC.md` 1.4. |
+ | Packing bundles (`.zip`, `.tar.gz`) | arkiv | A bundle is transport, not a source (see below). |
+ | Universal fallback viewer | arkiv | Lives in arkiv; longecho's site links to viewers, never becomes one. |
+@@ -22,19 +22,16 @@
+ ## The shared contract
+ 
+ 1. **The unit of work is a directory.** A `.zip` or `.tar.gz` bundle counts as a durable file, but longecho never reads inside it, so a bundle on its own is not a source. Exporters that want longecho to see an archive write the directory form, or put the bundle in a directory with a README.
+-2. **README frontmatter keys.** `name`, `description`, `datetime`, `generator`, `contents`. arkiv adds `arkiv_format`. All optional; unknown keys are preserved. Name cascade: frontmatter `name`, then the first level-one heading, then the directory name. Description cascade: frontmatter `description`, then the first paragraph. A source's identity always comes from its own README, never a parent's.
+-3. **`contents` means different things to each tool, by design.** Directory entries: longecho uses them to curate and order sub-sources in `build`. File entries: arkiv uses them as its import list and order; longecho treats them as information for readers only. Neither tool reinterprets the other's meaning.
+-4. **The `site/` generator convention.** Any tool that writes a viewer into `site/` also writes `site/README.md` with `generator: <tool> <version>`. From longecho 0.5.0, `longecho build` overwrites a non-empty `site/` only when that stamp starts with `longecho build`; any other `site/`, stamped or not, needs `--force`.
+-5. **`schema.yaml` is optional and read loosely by longecho.** longecho may display it (collections, counts, field descriptions). It is never required for compliance, never validated, and a shape longecho does not recognize is ignored, not an error.
+-6. **Durable formats.** longecho's list is the definition, kept as one registry (`longecho.formats.FORMATS`) where each entry has extensions, a media type, the readers that open it, and the reason it qualifies. arkiv does not copy the list. Its tests check that every mimetype its `media/` guidance recommends passes `longecho.formats.is_durable_mimetype` (which accepts common aliases such as `audio/x-wav`), or read the same data from `longecho formats --json`. Since 0.6.0 the list includes `.pdf`, `.epub`, `.eml`, `.mbox`, `.svg`, `.tif`/`.tiff`, `.wav`, `.flac`, `.mp3`, `.ogg`, `.opus`, `.mp4`, and `.webm`.
+-7. **Dependency direction.** Neither project requires the other at runtime. A test-only dependency is fine: arkiv's tests may assert that its output passes `longecho.check_compliance(path).compliant` and, from 0.6.0, that `.warnings` is empty (no unrecognized formats, no SQLite sidecar at risk).
+-8. **Files longecho may add to an archive.** `FIXITY.sha256` at an archive root (planned) and `site/` (from `build`). arkiv should not treat these as collections and should not delete them when re-exporting into the same directory.
++2. **README frontmatter keys.** `name`, `description`, `datetime`, `generator`, `contents`. arkiv adds `arkiv_format`, `arkiv_writer` (the arkiv that last wrote the files), and `uri_scheme`. All optional; unknown keys are preserved. arkiv keeps the producer's `generator` and writes one only when there is none. Name cascade: frontmatter `name`, then the first level-one heading, then the directory name. Description cascade: frontmatter `description`, then the first paragraph. A source's identity always comes from its own README, never a parent's.
++3. **`contents` means different things to each tool, by design.** Directory entries: longecho uses them to curate and order sub-sources in `build`; arkiv imports them as containers, one level deep. File entries: arkiv uses its `.jsonl` entries as its import list and order (with no `contents` key, every root `*.jsonl`), and keeps every other entry in place on re-export; longecho treats file entries as information for readers only. Neither tool reinterprets the other's meaning.
++4. **The `site/` generator convention.** Any tool that writes a viewer into `site/` also writes `site/README.md` with `generator: <tool> <version>`. From longecho 0.5.0, `longecho build` overwrites a non-empty `site/` only when that stamp starts with `longecho build`; any other `site/`, stamped or not, needs `--force`. `site` (like `media`) is a reserved collection name in arkiv.
++5. **`schema.yaml` is optional and read loosely by longecho.** longecho may display it (collections, counts, field descriptions). It is never required for compliance, never validated, and a shape longecho does not recognize is ignored, not an error. Its shape is normative in arkiv `SPEC.md` 1.4.
++6. **Durable formats.** longecho's list is the definition, kept as one registry (`longecho.formats.FORMATS`) where each entry has extensions, a media type, the readers that open it, and the reason it qualifies. arkiv does not copy the list. Its tests check that every mimetype its `media/` guidance recommends passes `longecho.formats.is_durable_mimetype` (which accepts common aliases such as `audio/x-wav`), or read the same data from `longecho formats --json`. Since 0.6.0 the list includes `.pdf`, `.epub`, `.eml`, `.mbox`, `.svg`, `.tif`/`.tiff`, `.wav`, `.flac`, `.mp3`, `.ogg`, `.opus`, `.mp4`, and `.webm`. arkiv's `media/` guidance points at `longecho formats` and the spec page, and recommends keeping `media/` at most two levels deep (`media/<kind>/<file>`): `longecho check` does not inspect deeper directories that lack a README and reports them as `not-inspected`, which a content-addressed layout such as `media/ab/cd/<hash>` triggers.
++7. **Dependency direction.** Neither project requires the other at runtime. A test-only dependency is fine: arkiv's tests assert that `Database.export()` and `write_archive`, flat and nested, pass `longecho.check_compliance(path).compliant` with `.warnings` empty (no unrecognized formats, no SQLite sidecar at risk, nothing too deep to inspect).
++8. **Files longecho may add to an archive.** `FIXITY.sha256` at an archive root (planned) and `site/` (from `build`). arkiv does not treat these as collections, does not delete them when re-exporting into the same directory, and leaves them out of its freshness checks (at the archive root and at each container's root). A re-export deletes only arkiv's own stale collection files and prunes `media/`; a surviving `FIXITY.sha256` is then stale and is longecho's to regenerate.
+ 
+-## Known divergence to resolve (arkiv's side)
++## Resolved divergence (arkiv 0.5.0)
+ 
+-As of 2026-10-19, six memex exporters write `schema.yaml` in two incompatible shapes:
++As of 2026-10-19, six memex exporters wrote `schema.yaml` in two incompatible shapes: collection-keyed (llm-memex, photo-memex, health-memex) and kind-keyed `{scheme, counts, kinds}` (mail-memex, book-memex, bookmark-memex).
+ 
+-- Collection-keyed, arkiv's documented shape (`<collection>: {record_count, metadata_keys}`): llm-memex, photo-memex, health-memex.
+-- Kind-keyed (`{scheme, counts, kinds: {<kind>: {description, uri, fields}}}`): mail-memex, book-memex, bookmark-memex.
+-
+-arkiv decides the canonical shape; longecho's display waits for that decision (see `schema-yaml-awareness.md`).
++arkiv 0.5.0 decided the canonical shape (`SPEC.md` 1.4): collection-keyed, with only collections at the top level. Each collection has `description`, `uri` (a URI template), `record_count`, `fields` (the known record fields, with counts and descriptions), and `metadata_keys` (each with `type`, `count`, `values` or `example`, `description`, and `value_descriptions`). The kind-keyed `scheme` moves to the README frontmatter as `uri_scheme`, and each kind becomes its own collection. arkiv skips a top-level entry that is not a collection, with a warning. The memex exporters migrate by calling `write_archive`; that is follow-on work in each memex repo. longecho's display can now follow this shape (see `schema-yaml-awareness.md`).
