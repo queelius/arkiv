@@ -23,6 +23,8 @@ from .bundle import (
     write_bundle,
 )
 from .database import Database
+from .archive import ArchiveResult, Collection, write_archive
+from .errors import ArkivWarning
 
 __all__ = [
     "Record",
@@ -38,6 +40,10 @@ __all__ = [
     "parse_readme",
     "save_readme",
     "Database",
+    "write_archive",
+    "Collection",
+    "ArchiveResult",
+    "ArkivWarning",
     "bundle_format",
     "is_bundle",
     "iter_jsonl",

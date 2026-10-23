@@ -3,27 +3,44 @@
 Must not import :mod:`arkiv.database`: the database builds on this module.
 """
 
+import json
 import os
+import tempfile
 import warnings
 from dataclasses import dataclass, field
+from datetime import datetime as _datetime
+from datetime import timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Set
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from . import __version__
 from .bundle import (
     _MEDIA_TOP,
     Member,
+    PathLike,
     _collision_key,
     _member_key,
     _normalized_members,
     _within,
+    bundle_format,
     iter_source_files,
     safe_relpath,
     write_bundle,
 )
 from .errors import ArkivWarning
 from .readme import Readme, parse_readme, render_readme
-from .record import Record
+from .record import Record, _json_safe, parse_record
 from .render import inject_schema_block, render_schema_details, render_schema_summary
 from .schema import (
     CollectionSchema,
@@ -812,3 +829,256 @@ def write_directory(
             if not path.is_symlink() and path.is_file():
                 path.unlink()
         _remove_empty_dirs(target, PurePosixPath(rel).parts)
+
+
+# -- write_archive (spec section 2) -------------------------------------------
+
+# Media types a reader can be expected to open decades from now. Advice for
+# producers, not a rule: arkiv checks nothing at runtime, and longecho keeps
+# the authoritative list of durable formats.
+RECOMMENDED_MEDIA_MIMETYPES: Tuple[str, ...] = (
+    "image/png",
+    "image/jpeg",
+    "image/svg+xml",
+    "application/pdf",
+    "audio/flac",
+    "audio/wav",
+    "video/mp4",
+    "text/plain",
+    "text/markdown",
+)
+
+# Frontmatter keys arkiv sets itself; a producer's extras may not reuse them.
+_OWN_FRONTMATTER = (
+    "name",
+    "description",
+    "datetime",
+    "generator",
+    "arkiv_format",
+    "contents",
+    "arkiv_writer",
+)
+
+_STAGE_PREFIX = ".arkiv-stage-"
+
+
+@dataclass(frozen=True)
+class Collection:
+    """One collection for :func:`write_archive`: its records and docs."""
+
+    records: Iterable[Mapping[str, Any]]
+    description: Optional[str] = None
+    uri: Optional[str] = None  # URI template, e.g. "mail-memex://email/<message_id>"
+    fields: Mapping[str, str] = field(default_factory=dict)  # mimetype/uri/... docs
+    keys: Mapping[str, str] = field(default_factory=dict)  # metadata dotted paths
+
+
+@dataclass(frozen=True)
+class ArchiveResult:
+    """What :func:`write_archive` wrote."""
+
+    path: Path
+    form: str  # "directory" | "zip" | "tar.gz"
+    record_counts: Mapping[str, int]
+
+
+def plain_paragraph(name: str, generator: str) -> str:
+    """The opening paragraph of a README body, for a reader with no tools.
+
+    One paragraph: what the archive is, who wrote it, and how to read it.
+    Shared by :func:`write_archive` and ``Database.export``.
+    """
+    return (
+        f"This is {name}, a personal data archive written by {generator} in "
+        "the arkiv format. Each .jsonl file is one collection, with one JSON "
+        "object per line, and any text editor can open it; schema.yaml "
+        "describes the fields."
+    )
+
+
+def _utc_stamp() -> str:
+    return _datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalized(name: str, records: Iterable[Mapping[str, Any]]) -> Iterator[Record]:
+    """Decision 10: each record as JSON would hold it, then as a ``Record``,
+    one at a time, so the schema describes exactly what the JSONL holds."""
+    for i, raw in enumerate(records):
+        data = json.loads(json.dumps(_json_safe(raw), default=str))
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"collection {name!r}: record {i} is not an object "
+                f"({type(raw).__name__})"
+            )
+        yield parse_record(data)
+
+
+def _container_frontmatter(name: str, coll: Collection) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"name": name}
+    if coll.description:
+        out["description"] = coll.description
+    return out
+
+
+def _collection_spec(name: str, coll: Collection, nested: bool) -> CollectionSpec:
+    return CollectionSpec(
+        name=name,
+        path=f"{name}/{name}.jsonl" if nested else f"{name}.jsonl",
+        records=_normalized(name, coll.records),
+        description=coll.description,
+        uri=coll.uri,
+        field_docs=dict(coll.fields),
+        key_docs={
+            key: SchemaEntry(type="string", count=0, description=text)
+            for key, text in coll.keys.items()
+        },
+    )
+
+
+def _media_members(media: Mapping[str, Union[bytes, PathLike]]) -> Dict[str, Member]:
+    out: Dict[str, Member] = {}
+    for key, value in media.items():
+        try:
+            rel = safe_relpath(key)
+        except ValueError:
+            raise ValueError(f"unsafe media path: {key!r}") from None
+        if isinstance(value, bytes):
+            out[f"{_MEDIA_TOP}/{rel.as_posix()}"] = value
+            continue
+        try:
+            source = Path(value)
+        except TypeError:
+            raise ValueError(
+                f"media {key!r}: expected bytes or a path, got {type(value).__name__}"
+            ) from None
+        if not source.is_file():
+            raise FileNotFoundError(f"media {key!r}: no such file: {source!s}")
+        out[f"{_MEDIA_TOP}/{rel.as_posix()}"] = source
+    return out
+
+
+def _missing_ancestors(path: Path) -> List[Path]:
+    """``path`` and its parents that do not exist yet, shallowest first."""
+    missing: List[Path] = []
+    for p in [path, *path.parents]:
+        if p.exists():
+            break
+        missing.append(p)
+    return missing[::-1]
+
+
+def write_archive(
+    path: PathLike,
+    collections: Mapping[str, Union[Collection, Iterable[Mapping[str, Any]]]],
+    *,
+    name: str,
+    description: str,
+    generator: str,
+    readme_body: Optional[str] = None,
+    frontmatter: Optional[Mapping[str, Any]] = None,
+    media: Optional[Mapping[str, Union[bytes, PathLike]]] = None,
+    nested: bool = False,
+    datetime: Optional[str] = None,
+) -> ArchiveResult:
+    """Write an arkiv archive at ``path``; the one producer entry point.
+
+    ``collections`` maps a collection name to a :class:`Collection`, or to a
+    plain iterable of record mappings. Records are streamed once, each into
+    its JSONL file and schema discovery together, so a generator is never
+    materialized. Each record is normalized to the five known fields
+    (unknown keys go into ``metadata``), and values JSON cannot hold
+    (``datetime``, ``Decimal``, ``nan``) are written as strings, so every
+    line is strict JSON. A declared collection with no records is written as
+    an empty file.
+
+    The form follows the extension: ``.zip``, ``.tar.gz`` and ``.tgz`` give
+    a bundle, anything else a directory. The directory is the form to keep.
+    A bundle is transport, not a source: to be seen by longecho, put it in a
+    directory with a README. ``.jsonl`` and ``.jsonl.gz`` are refused.
+
+    The README carries ``name``, ``description``, ``datetime`` (the current
+    UTC time unless given; pass it for byte-identical output),
+    ``generator``, ``arkiv_format``, ``contents`` and ``arkiv_writer``, then
+    ``frontmatter`` extras such as ``{"uri_scheme": "mail-memex"}``; an extra
+    that reuses one of those keys raises ``ValueError``. The body opens with
+    :func:`plain_paragraph`, then ``readme_body``, then the schema summary.
+    With ``nested`` each collection gets its own subdirectory, README and
+    ``schema.yaml``.
+
+    ``media`` maps a path relative to ``media/`` to the file's bytes or a
+    path to read (streamed, never held whole). Prefer the types in
+    :data:`RECOMMENDED_MEDIA_MIMETYPES`; longecho holds the durable list, and
+    arkiv does not check.
+
+    Writing over an existing arkiv directory is a re-export: the previous
+    README's collection files that are no longer written are deleted, and
+    ``media/`` ends up holding exactly ``media``. Every other file
+    (``site/``, a listed ``notes.pdf``) is kept. A surviving
+    ``FIXITY.sha256`` is now stale; regenerating it is longecho's job.
+
+    Names, paths, media keys and frontmatter are validated before any record
+    is read. Files are written atomically, a bundle as a whole; a failure
+    leaves no stage directory and no directory this call created.
+    """
+    target = Path(path)
+    fmt = bundle_format(target)
+    if fmt not in ("dir", "zip", "tar.gz"):
+        raise ValueError(f"write_archive: cannot write {fmt!r} output: {target!s}")
+    extras = dict(frontmatter or {})
+    clash = [k for k in extras if k in _OWN_FRONTMATTER]
+    if clash:
+        raise ValueError(
+            f"frontmatter keys {clash} are set by write_archive; "
+            "pass them as arguments or leave them out"
+        )
+    if fmt == "dir" and target.exists() and not target.is_dir():
+        raise ValueError(f"write_archive: not a directory: {target!s}")
+    body = plain_paragraph(name, generator)
+    if readme_body:
+        body += "\n\n" + readme_body
+    docs = {
+        n: v if isinstance(v, Collection) else Collection(records=v)
+        for n, v in collections.items()
+    }
+    spec = ArchiveSpec(
+        frontmatter={
+            "name": name,
+            "description": description,
+            "datetime": datetime if datetime is not None else _utc_stamp(),
+            "generator": generator,
+            **extras,
+        },
+        body=body,
+        collections=[_collection_spec(n, c, nested) for n, c in docs.items()],
+        containers=(
+            {n: Readme(_container_frontmatter(n, c), "") for n, c in docs.items()}
+            if nested
+            else {}
+        ),
+        media=_media_members(media or {}),
+    )
+
+    holder = target if fmt == "dir" else target.parent
+    created = _missing_ancestors(holder)
+    try:
+        holder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=holder, prefix=_STAGE_PREFIX) as stage:
+            built = build_members(spec, Path(stage))
+            if fmt == "dir":
+                write_directory(
+                    target, built.members, stale_paths(target, built.members)
+                )
+            else:
+                write_bundle(target, built.members)
+    except BaseException:
+        for directory in reversed(created):
+            try:
+                directory.rmdir()
+            except OSError:  # not empty, or already gone
+                break
+        raise
+    return ArchiveResult(
+        path=target,
+        form="directory" if fmt == "dir" else fmt,
+        record_counts=built.record_counts,
+    )
