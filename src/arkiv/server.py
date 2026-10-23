@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from .database import Database
+from .readme import archive_identity
 
 # Default cap on rows returned to the LLM by the sql_query tool, so a broad
 # query cannot pull (or OOM on) the whole archive in one call.
@@ -29,29 +30,51 @@ class ArkivServer:
     def __init__(self, db_path: Union[str, Path], writable: bool = False):
         self.db = Database(db_path, read_only=not writable)
         self.writable = writable
+        # The archive's directory name, the last step of the name cascade: an
+        # auto-db (``<archive>/arkiv.db``) is named for its directory.
+        path = Path(db_path).resolve()
+        self._dirname = path.parent.name if path.name == "arkiv.db" else path.stem
 
     def get_manifest(self) -> Dict[str, Any]:
-        """Return archive overview from _metadata + DB info + schema."""
-        readme = self.db.get_readme()
-        fm = readme.frontmatter if readme else {}
-        result = {k: fm[k] for k in ("name", "description") if k in fm}
+        """Return archive overview from the stored README, collections and schema.
 
-        # Build collections from DB
-        info = self.db.get_info()
-        collections = []
+        ``name`` is always present and ``description`` when known (the one
+        cascade, ``archive_identity``). Collections follow ``_collections``
+        order, then any others by name; each ``file`` is its stored path. A
+        database without ``_collections`` (0.4, read-only) lists descriptions
+        from the stored root ``contents`` instead.
+        """
+        readme = self.db.get_readme()
+        name, description = archive_identity(readme, self._dirname)
+        result: Dict[str, Any] = {"name": name}
+        if description:
+            result["description"] = description
+
+        fm = readme.frontmatter if readme else {}
+        contents = fm.get("contents")
         content_desc = {}
-        for item in fm.get("contents") or []:
-            if isinstance(item, dict) and "path" in item:
+        for item in contents if isinstance(contents, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
                 content_desc[Path(item["path"]).stem] = item.get("description")
 
-        for name, data in info["collections"].items():
-            coll = {
-                "file": f"{name}.jsonl",
-                "record_count": data["record_count"],
+        counts = {
+            cname: data["record_count"]
+            for cname, data in self.db.get_info()["collections"].items()
+        }
+        rows = {row.name: row for row in self.db.load_collections()}
+        ordered = list(rows) + sorted(set(counts) - set(rows))
+
+        collections = []
+        for cname in ordered:
+            row = rows.get(cname)
+            coll: Dict[str, Any] = {
+                "file": (row.path if row and row.path else f"{cname}.jsonl"),
+                "record_count": counts.get(cname, 0),
             }
-            if name in content_desc and content_desc[name]:
-                coll["description"] = content_desc[name]
-            schema = self.db.get_schema(name)
+            desc = row.description if row else content_desc.get(cname)
+            if desc:
+                coll["description"] = desc
+            schema = self.db.get_schema(cname)
             if schema and "metadata_keys" in schema:
                 coll["schema"] = {"metadata_keys": schema["metadata_keys"]}
             collections.append(coll)

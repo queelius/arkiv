@@ -444,7 +444,8 @@ class TestServerManifestWithoutReadme:
 
         srv = ArkivServer(db_path=tmp_path / "test.db")
         result = srv.get_manifest()
-        assert "name" not in result
+        # Spec section 5: the name always resolves (here, the db file stem).
+        assert result["name"] == "test"
         assert "description" not in result
         assert len(result["collections"]) == 1
         assert result["collections"][0]["file"] == "data.jsonl"

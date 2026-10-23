@@ -3,6 +3,7 @@
 import pytest
 from arkiv.readme import (
     Readme,
+    archive_identity,
     split_frontmatter,
     parse_readme,
     render_readme,
@@ -234,3 +235,58 @@ def test_render_readme_uses_safe_dump_and_matches_old_bytes():
         render_readme(Readme({"p": Path("x")}, ""))
     with pytest.raises(yaml.YAMLError):
         _dump_frontmatter({"p": Path("x")})
+
+
+class TestArchiveIdentity:
+    """Spec section 5: one name and description cascade."""
+
+    def test_identity_cascade(self):
+        full = Readme(
+            frontmatter={"name": "FM name", "description": "FM desc"},
+            body="# Heading\n\nFirst paragraph.\n",
+        )
+        assert archive_identity(full, "dir") == ("FM name", "FM desc")
+
+        # name falls to the first level-one heading, description to the paragraph
+        body_only = Readme(body="Preamble line.\n\n# Heading\n\nLater.\n")
+        assert archive_identity(body_only, "dir") == ("Heading", "Preamble line.")
+
+        # empty and non-string frontmatter values do not count
+        weak = Readme(frontmatter={"name": "", "description": 3}, body="# H\n\nText\n")
+        assert archive_identity(weak, "dir") == ("H", "Text")
+
+        # no heading: the directory name; no paragraph: no description
+        assert archive_identity(Readme(body="## Sub only\n"), "dir") == ("dir", None)
+        assert archive_identity(None, "dir") == ("dir", None)
+
+    def test_identity_paragraph_rules(self):
+        readme = Readme(body="## Sub\n\nline one\n  line two  \n\nsecond paragraph\n")
+        assert archive_identity(readme, "d")[1] == "line one line two"
+        # a heading ends a running paragraph
+        assert archive_identity(Readme(body="para\n# H\nmore\n"), "d") == (
+            "H",
+            "para",
+        )
+        # "#hashtag" is a heading line for paragraphs; "## x" is not level one
+        assert archive_identity(Readme(body="## x\n#tag\n\nreal\n"), "d") == (
+            "d",
+            "real",
+        )
+
+    def test_identity_skips_schema_block(self):
+        body = (
+            "<!-- arkiv:schema:begin -->\n"
+            "# Schema heading\n\nGenerated text.\n"
+            "<!-- arkiv:schema:end -->\n\n"
+            "# Real\n\nProse.\n"
+        )
+        assert archive_identity(Readme(body=body), "d") == ("Real", "Prose.")
+
+    def test_identity_block_only_body(self):
+        body = "<!-- arkiv:schema:begin -->\nGenerated.\n<!-- arkiv:schema:end -->\n"
+        assert archive_identity(Readme(body=body), "d") == ("d", None)
+
+    def test_identity_unterminated_sentinel_is_prose(self):
+        # no end sentinel: inject_schema_block would not see a block either
+        body = "<!-- arkiv:schema:begin -->\n# Title\n"
+        assert archive_identity(Readme(body=body), "d")[0] == "Title"

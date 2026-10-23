@@ -3,7 +3,9 @@
 import yaml
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+
+from .render import BEGIN_SENTINEL, END_SENTINEL
 
 
 @dataclass
@@ -94,3 +96,71 @@ def render_readme(readme: Readme) -> str:
 def save_readme(readme: Readme, path: Union[str, Path]) -> None:
     """Write README.md with YAML frontmatter."""
     Path(path).write_text(render_readme(readme), encoding="utf-8")
+
+
+def _text(value: Any) -> Optional[str]:
+    """``value`` when it is a non-empty string, else None."""
+    return value if isinstance(value, str) and value else None
+
+
+def _prose_lines(body: str) -> Iterator[str]:
+    """The body's lines outside the schema block (inclusive of its sentinels).
+
+    A sentinel counts only on its own line, as in ``render.inject_schema_block``;
+    a begin sentinel with no end after it opens no block.
+    """
+    lines = body.splitlines()
+    ends = [i for i, line in enumerate(lines) if line.strip() == END_SENTINEL]
+    skip_until = -1
+    for i, line in enumerate(lines):
+        if i <= skip_until:
+            continue
+        if line.strip() == BEGIN_SENTINEL:
+            end = next((e for e in ends if e > i), None)
+            if end is not None:
+                skip_until = end
+                yield ""  # a block ends whatever paragraph precedes it
+                continue
+        yield line
+
+
+def _is_heading(line: str) -> bool:
+    return line.startswith("#")
+
+
+def _first_heading(body: str) -> Optional[str]:
+    """The text of the first level-one heading (``# `` and exactly one ``#``)."""
+    for line in _prose_lines(body):
+        if line.startswith("# "):
+            text = line[2:].strip()
+            if text:
+                return text
+    return None
+
+
+def _first_paragraph(body: str) -> Optional[str]:
+    """The first run of non-blank, non-heading lines, joined with spaces."""
+    run: List[str] = []
+    for line in _prose_lines(body):
+        if line.strip() and not _is_heading(line):
+            run.append(line.strip())
+        elif run:
+            break
+    return " ".join(run) or None
+
+
+def archive_identity(
+    readme: Optional[Readme], dirname: str
+) -> Tuple[str, Optional[str]]:
+    """The one name and description cascade, as ``(name, description)``.
+
+    Name: frontmatter ``name``, then the first level-one heading of the body,
+    then ``dirname``. Description: frontmatter ``description``, then the first
+    paragraph of the body, else None. A frontmatter value counts only when it
+    is a non-empty string. The auto-generated schema block is skipped.
+    """
+    frontmatter = readme.frontmatter if readme else {}
+    body = readme.body if readme else ""
+    name = _text(frontmatter.get("name")) or _first_heading(body) or dirname
+    description = _text(frontmatter.get("description")) or _first_paragraph(body)
+    return name, description

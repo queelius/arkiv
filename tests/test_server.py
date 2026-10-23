@@ -89,6 +89,140 @@ class TestArkivServer:
         srv.close()
 
 
+class TestManifestIdentity:
+    """Spec section 5: get_manifest uses the _collections table and cascade."""
+
+    def test_manifest_uses_collections_table(self, tmp_path):
+        from arkiv.archive import write_archive
+
+        arch = tmp_path / "arch"
+        write_archive(
+            arch,
+            {"alpha": [{"content": "a"}], "beta": [{"content": "b"}, {"content": "c"}]},
+            name="Nested",
+            description="A nested archive",
+            generator="t",
+            nested=True,
+        )
+        # curate a collection description in its own container README
+        from arkiv.database import Database
+
+        db = Database(tmp_path / "x.db")
+        db.import_directory(arch)
+        db.close()
+        srv = ArkivServer(db_path=tmp_path / "x.db")
+        result = srv.get_manifest()
+        srv.close()
+        assert result["name"] == "Nested"
+        assert result["description"] == "A nested archive"
+        files = {c["file"]: c["record_count"] for c in result["collections"]}
+        assert files == {"alpha/alpha.jsonl": 1, "beta/beta.jsonl": 2}
+
+    def test_manifest_collection_row_description_and_empty_collection(self, tmp_path):
+        from arkiv.archive import Collection, write_archive
+        from arkiv.database import Database
+
+        arch = tmp_path / "arch"
+        write_archive(
+            arch,
+            {
+                "zed": Collection(records=[{"content": "z"}], description="Zed docs"),
+                "empty": Collection(records=[], description="Nothing yet"),
+            },
+            name="N",
+            description="D",
+            generator="t",
+        )
+        db = Database(tmp_path / "x.db")
+        db.import_directory(arch)
+        db.close()
+        srv = ArkivServer(db_path=tmp_path / "x.db")
+        colls = srv.get_manifest()["collections"]
+        srv.close()
+        by_file = {c["file"]: c for c in colls}
+        assert by_file["zed.jsonl"]["description"] == "Zed docs"
+        assert by_file["empty.jsonl"]["description"] == "Nothing yet"
+        assert by_file["empty.jsonl"]["record_count"] == 0
+        # _collections (import) order
+        assert [c["file"] for c in colls] == ["zed.jsonl", "empty.jsonl"]
+
+    def test_manifest_name_fallback_for_auto_db(self, tmp_path):
+        d = tmp_path / "my-archive"
+        d.mkdir()
+        (d / "data.jsonl").write_text('{"content": "x"}\n')
+        from arkiv.database import Database
+
+        db = Database(d / "arkiv.db")
+        db.import_directory(d)
+        db.close()
+        srv = ArkivServer(db_path=d / "arkiv.db")
+        manifest = srv.get_manifest()
+        srv.close()
+        assert manifest["name"] == "my-archive"
+        assert "description" not in manifest
+
+        db = Database(tmp_path / "other.db")
+        db.import_directory(d)
+        db.close()
+        srv = ArkivServer(db_path=tmp_path / "other.db")
+        assert srv.get_manifest()["name"] == "other"
+        srv.close()
+
+    def test_manifest_name_and_description_from_body(self, tmp_path):
+        from arkiv.database import Database
+        from arkiv.readme import Readme, save_readme
+
+        (tmp_path / "data.jsonl").write_text('{"content": "x"}\n')
+        save_readme(
+            Readme(
+                frontmatter={"contents": ["data.jsonl"]},
+                body="# Body title\n\nBody paragraph.\n",
+            ),
+            tmp_path / "README.md",
+        )
+        db = Database(tmp_path / "x.db")
+        db.import_readme(tmp_path / "README.md")
+        db.close()
+        srv = ArkivServer(db_path=tmp_path / "x.db")
+        manifest = srv.get_manifest()
+        srv.close()
+        assert manifest["name"] == "Body title"
+        assert manifest["description"] == "Body paragraph."
+
+    def test_manifest_old_db(self, tmp_path):
+        """Review Focus 5: a 0.4 database (no _collections) read-only."""
+        import sqlite3
+
+        p = tmp_path / "old.db"
+        conn = sqlite3.connect(str(p))
+        conn.executescript(
+            "CREATE TABLE records (id INTEGER PRIMARY KEY, collection TEXT, "
+            "mimetype TEXT, uri TEXT, content TEXT, timestamp TEXT, "
+            "timestamp_original TEXT, metadata JSON);"
+            "CREATE TABLE _schema (collection TEXT, key_path TEXT, type TEXT, "
+            "count INTEGER, sample_values TEXT, description TEXT);"
+            "CREATE TABLE _metadata (key TEXT PRIMARY KEY, value TEXT);"
+        )
+        conn.execute("INSERT INTO records (collection, content) VALUES ('notes', 'hi')")
+        conn.execute(
+            "INSERT INTO _metadata VALUES ('readme_frontmatter', ?)",
+            (
+                "name: Old\ndescription: Old archive\ncontents:\n"
+                "- path: notes.jsonl\n  description: Old notes\n",
+            ),
+        )
+        conn.commit()
+        conn.close()
+        srv = ArkivServer(db_path=p)
+        result = srv.get_manifest()
+        srv.close()
+        assert result["name"] == "Old"
+        assert result["description"] == "Old archive"
+        assert result["collections"][0]["file"] == "notes.jsonl"
+        assert result["collections"][0]["description"] == "Old notes"
+        assert result["collections"][0]["record_count"] == 1
+
+
 class TestWritableServer:
     def test_insert_record_via_server(self, tmp_path):
         """Write via Database.insert_record, read back via ArkivServer."""
