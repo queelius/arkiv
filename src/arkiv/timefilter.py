@@ -106,7 +106,9 @@ def _validate_time_arg(name: str, value: str) -> None:
 
 
 def build_time_filter(
-    since: Optional[str] = None, until: Optional[str] = None
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    column: str = "timestamp",
 ) -> Tuple[str, List[str]]:
     """Build SQL WHERE clause for timestamp filtering.
 
@@ -118,6 +120,8 @@ def build_time_filter(
                the stored form, or naive with 'T', used as given), uses
                inclusive <= comparison. Otherwise treats as a date prefix
                and uses exclusive < with increment_iso_prefix().
+        column: The SQL expression compared against the bounds; it must
+                yield the canonical form. An internal expression, never input.
 
     Returns:
         Tuple of (WHERE clause fragment, list of parameter values).
@@ -131,16 +135,16 @@ def build_time_filter(
     # date prefixes are naive and pass through unchanged.
     if since is not None:
         _validate_time_arg("since", since)
-        clauses.append("(timestamp IS NULL OR timestamp >= ?)")
+        clauses.append(f"({column} IS NULL OR {column} >= ?)")
         params.append(normalize_timestamp(since)[0])
 
     if until is not None:
         _validate_time_arg("until", until)
         if _is_full_timestamp(until):
-            clauses.append("(timestamp IS NULL OR timestamp <= ?)")
+            clauses.append(f"({column} IS NULL OR {column} <= ?)")
             params.append(normalize_timestamp(until)[0])
         else:
-            clauses.append("(timestamp IS NULL OR timestamp < ?)")
+            clauses.append(f"({column} IS NULL OR {column} < ?)")
             params.append(increment_iso_prefix(until))
 
     if not clauses:

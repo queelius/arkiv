@@ -596,7 +596,7 @@ The `_metadata` table holds the root README and bookkeeping:
 - `import_layout(layout)` imports every collection of a layout in one transaction: records, `_schema` rows (live from the data, curated from `schema.yaml` by the precedence in [1.4](#containers-and-precedence)), `_collections` rows, `_readmes` rows, and the root README. A failed import changes nothing.
 - `import_directory(dir)` and `import_readme(path)` discover the layout, import it, and then store `media/` in `_assets` (`import_assets`). Symbolic links and hidden files are never stored.
 - `import_jsonl(path, collection)` replaces one collection from a bare JSONL file.
-- Each record's `timestamp` is stored in canonical form, with the input kept in `timestamp_original` when it differed. A database written by an older arkiv is migrated to the canonical form on its first writable open. A read-only open of an unmigrated database keeps its old `...Z` values, so an inclusive `--until` bound written in the new form can exclude a row exactly at the bound until the next convert or writable open.
+- Each record's `timestamp` is stored in canonical form, with the input kept in `timestamp_original` when it differed. A database written by an older arkiv is migrated to the canonical form on its first writable open. A read-only open of an unmigrated database keeps its old `...Z` values; `--since`/`--until` then compare the canonical form of each row's input, so the slice is the one the migrated database gives.
 - Reserved and colliding collection names are imported with a warning (`ArkivWarning`), as are an unrecognized `arkiv_format` and a directory entry inside a container README.
 
 ### Export semantics

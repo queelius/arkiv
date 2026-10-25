@@ -88,7 +88,7 @@ The canonical `schema.yaml` shape (SPEC 1.4): top level holds collections only; 
 SQLite only; layout and member logic live in `archive.py`.
 
 SQLite tables:
-- `records` -- (id, collection, mimetype, uri, content, timestamp, timestamp_original, metadata JSON). `timestamp` holds zoned inputs in canonical form (`...SS.ffffffZ`) so lexicographic order equals chronological order and `--since`/`--until` are correct; `timestamp_original` holds the exact input when it differed (NULL otherwise) and `export()` writes it back (`COALESCE(timestamp_original, timestamp)`) so the directory form is lossless. `_migrate_timestamps()` rewrites older databases into the canonical form once, on a writable open (marked by `_metadata['timestamp_form']`); a read-only open of an unmigrated database keeps the old `...Z` values.
+- `records` -- (id, collection, mimetype, uri, content, timestamp, timestamp_original, metadata JSON). `timestamp` holds zoned inputs in canonical form (`...SS.ffffffZ`) so lexicographic order equals chronological order and `--since`/`--until` are correct; `timestamp_original` holds the exact input when it differed (NULL otherwise) and `export()` writes it back (`COALESCE(timestamp_original, timestamp)`) so the directory form is lossless. `_migrate_timestamps()` rewrites older databases into the canonical form once, on a writable open (marked by `_metadata['timestamp_form']`); a read-only open of an unmigrated database keeps the old `...Z` values, so `_timestamp_filter_sql()` has `--since`/`--until` compare `arkiv_canonical_timestamp(<input>)` (a connection function giving exactly the migrated value) there, and the plain indexed `timestamp` once migrated.
 - `_schema` -- (collection, key_path, type, count, sample_values, description, example, value_descriptions). `sample_values` holds only enumerated `values` (JSON); `example` (JSON) a high-cardinality key's example; `value_descriptions` (JSON) the curated per-value notes. `_load_schema_entries()` is the one reader.
 - `_collections` -- (collection PRIMARY KEY, path, description, uri, fields JSON). The stored layout (`path` relative to the archive root, NULL when there is none) and curated collection metadata. Rowid order is the collection order (decision 4). `load_collections()` is the one reader.
 - `_readmes` -- (dir PRIMARY KEY, frontmatter YAML text, body). One row per container directory; both NULL means a container with no README (decision 2). `load_readmes()` is the one reader.
@@ -140,7 +140,7 @@ Errors meant for the user must be `ValueError` or `FileNotFoundError`: `main()` 
 
 ### Temporal Filtering (`timefilter.py`)
 
-`increment_iso_prefix()` handles ISO 8601 date arithmetic. `build_time_filter()` constructs SQL WHERE clauses for `--since`/`--until`; zoned bounds are normalized to the canonical form first, and naive bounds with `T` are compared as given. Used by `export()`.
+`increment_iso_prefix()` handles ISO 8601 date arithmetic. `build_time_filter()` constructs SQL WHERE clauses for `--since`/`--until`; zoned bounds are normalized to the canonical form first, and naive bounds with `T` are compared as given. Its `column` argument is the SQL expression compared (`Database._timestamp_filter_sql()`). Used by `export()`.
 
 ### Bundle Support (`bundle.py`)
 

@@ -208,8 +208,9 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
   column. Queries that compare against literal `...Z` strings should use
   the canonical form. A database written by 0.4 is migrated on its first
   writable open (or the next convert). A read-only open of an unmigrated
-  database keeps the old values, so an inclusive `--until` bound written
-  in the new form can exclude a row exactly at the bound until then.
+  database keeps the old values, but `--since`/`--until` still compare
+  each row's canonical form, so an export slices it exactly as it would
+  the migrated database.
 - **The first `query` / `mcp` after upgrading rebuilds the auto-db once**
   (a 0.4.1 auto-db has no stat signature). If that database holds
   unexported `--writable` writes, the rebuild is refused with the export

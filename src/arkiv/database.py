@@ -219,6 +219,12 @@ def _allow_all(*_args: Any) -> int:
     return sqlite3.SQLITE_OK
 
 
+def _canonical_timestamp(value: Any) -> Any:
+    """SQL function body: a stored timestamp in the canonical form, exactly
+    as ``_migrate_timestamps`` would store it (other values unchanged)."""
+    return normalize_timestamp(value)[0]
+
+
 class Database:
     """SQLite query layer over arkiv records."""
 
@@ -1065,7 +1071,9 @@ class Database:
         from . import __version__
         from .timefilter import build_time_filter
 
-        time_clause, time_params = build_time_filter(since, until)
+        time_clause, time_params = build_time_filter(
+            since, until, self._timestamp_filter_sql()
+        )
         stored = self._load_readme_metadata()
         frontmatter = dict(stored.frontmatter) if stored is not None else {}
         if frontmatter.get("generator") is None:
@@ -1128,6 +1136,26 @@ class Database:
             forced_layout=nested is not None,
         )
 
+    def _timestamp_input_sql(self) -> str:
+        """The exact timestamp input of a row: ``timestamp_original`` when
+        set, else ``timestamp``; a pre-migration database without the
+        ``timestamp_original`` column (opened read-only) has only the latter."""
+        if self._has_column("records", "timestamp_original"):
+            return "COALESCE(timestamp_original, timestamp)"
+        return "timestamp"
+
+    def _timestamp_filter_sql(self) -> str:
+        """The expression ``--since``/``--until`` compare: the canonical form
+        of each row's timestamp (spec section 6). A migrated database stores
+        it in ``timestamp`` (and its index serves the filter). An unmigrated
+        one, which a read-only open leaves as it is, may hold whole seconds
+        as ``...SSZ``, which sorts after a canonical ``...SS.000000Z`` bound,
+        so each row's input is canonicalized as the migration would."""
+        if self.get_metadata_value("timestamp_form") is not None:
+            return "timestamp"
+        self.conn.create_function("arkiv_canonical_timestamp", 1, _canonical_timestamp)
+        return f"arkiv_canonical_timestamp({self._timestamp_input_sql()})"
+
     def _filtered_count(self, collection: Any, clause: str, params: List[str]) -> int:
         count: int = self.conn.execute(
             f"SELECT COUNT(*) FROM records WHERE collection = ? AND {clause}",
@@ -1144,11 +1172,7 @@ class Database:
         is lossless, while the filter compares the normalized column; a
         pre-migration database without ``timestamp_original`` (opened
         read-only) emits ``timestamp``."""
-        ts_expr = (
-            "COALESCE(timestamp_original, timestamp)"
-            if self._has_column("records", "timestamp_original")
-            else "timestamp"
-        )
+        ts_expr = self._timestamp_input_sql()
         columns = ", ".join(ts_expr if f == "timestamp" else f for f in _STRING_FIELDS)
         sql = (
             f"SELECT id, {columns}, metadata FROM records WHERE collection = ?"

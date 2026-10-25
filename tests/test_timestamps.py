@@ -7,7 +7,10 @@ when unchanged) and written back on export, so the directory form stays
 lossless.
 """
 
+import json
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -418,3 +421,112 @@ class TestMigration:
         rows, form = _timestamps(path)
         assert rows == [("2024-01-01T00:00:00Z", None)]
         assert form == []
+
+
+def _exported_timestamps(db_path, out, **bounds):
+    """Export *db_path* read-only (as `arkiv convert db dir` opens it) with
+    the given since/until bounds; return the exported timestamps in order."""
+    db = Database(db_path, read_only=True)
+    try:
+        db.export(out, **bounds)
+    finally:
+        db.close()
+    jsonl = out / "data.jsonl"
+    if not jsonl.exists():
+        return []
+    return [json.loads(line).get("timestamp") for line in jsonl.open()]
+
+
+class TestUnmigratedFilter:
+    """An unmigrated 0.4 database holds whole seconds as `...SSZ`, while
+    bounds are canonical `...SS.ffffffZ`; the filter must compare the
+    canonical form of each row, not the stored text (Codex review P2)."""
+
+    def _old_db(self, tmp_path):
+        path = tmp_path / "old.db"
+        _make_old_db(
+            path,
+            [
+                ("2024-01-01T07:00:00Z", None),
+                ("2024-01-01T08:00:00Z", None),
+                ("2024-01-01T08:00:00.500000Z", None),
+                ("2024-01-01T09:00:00Z", "2024-01-01T10:00:00+01:00"),
+                (None, None),
+            ],
+        )
+        return path
+
+    def test_inclusive_until_keeps_the_record_at_the_bound(self, tmp_path):
+        got = _exported_timestamps(
+            self._old_db(tmp_path), tmp_path / "out", until="2024-01-01T08:00:00Z"
+        )
+        assert got == ["2024-01-01T07:00:00Z", "2024-01-01T08:00:00Z", None]
+
+    def test_fractional_since_drops_the_earlier_whole_second(self, tmp_path):
+        got = _exported_timestamps(
+            self._old_db(tmp_path), tmp_path / "out", since="2024-01-01T08:00:00.5Z"
+        )
+        assert got == [
+            "2024-01-01T08:00:00.500000Z",
+            "2024-01-01T10:00:00+01:00",
+            None,
+        ]
+
+    def test_filter_reads_the_original_input(self, tmp_path):
+        # The +01:00 row is 09:00Z; its original input is what is compared.
+        got = _exported_timestamps(
+            self._old_db(tmp_path),
+            tmp_path / "out",
+            since="2024-01-01T09:00:00Z",
+            until="2024-01-01T09:00:00Z",
+        )
+        assert got == ["2024-01-01T10:00:00+01:00", None]
+
+    def test_matches_the_migrated_database(self, tmp_path):
+        old = self._old_db(tmp_path)
+        migrated = tmp_path / "migrated.db"
+        migrated.write_bytes(old.read_bytes())
+        Database(migrated).close()  # writable open migrates
+        bounds = {"since": "2024-01-01T08:00:00Z", "until": "2024-01-01T09:00:00Z"}
+        assert _exported_timestamps(
+            old, tmp_path / "a", **bounds
+        ) == _exported_timestamps(migrated, tmp_path / "b", **bounds)
+
+    def test_cli_until_on_unmigrated_database(self, tmp_path):
+        old = self._old_db(tmp_path)
+        out = tmp_path / "out"
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "arkiv.cli",
+                "convert",
+                str(old),
+                str(out),
+                "--until",
+                "2024-01-01T08:00:00Z",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        lines = (out / "data.jsonl").read_text().splitlines()
+        assert [json.loads(line).get("timestamp") for line in lines] == [
+            "2024-01-01T07:00:00Z",
+            "2024-01-01T08:00:00Z",
+            None,
+        ]
+
+
+class TestTimeFilterColumn:
+    def test_default_column_is_timestamp(self):
+        clause, _ = build_time_filter(since="2024")
+        assert clause == "(timestamp IS NULL OR timestamp >= ?)"
+
+    def test_column_expression_is_used_on_both_sides(self):
+        clause, params = build_time_filter(
+            since="2024", until="2024-06", column="ts(x)"
+        )
+        assert clause == (
+            "(ts(x) IS NULL OR ts(x) >= ?) AND (ts(x) IS NULL OR ts(x) < ?)"
+        )
+        assert params == ["2024", "2024-07"]
