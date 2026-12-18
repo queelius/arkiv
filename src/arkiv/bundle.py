@@ -295,10 +295,11 @@ def is_source_path(rel: PurePosixPath) -> bool:
     return not (len(rel.parts) == 1 and rel.suffix.lower() in _DERIVED_SUFFIXES)
 
 
-# Files longecho's ``build`` regenerates inside the archive. They ship in a
-# bundle (they are part of the directory being transported) but are not
-# data, so they must not make ``status`` report drift or force a rebuild.
-_FIXITY_NAME = "FIXITY.sha256"
+# Files longecho writes inside an archive: ``SHA256SUMS`` from ``seal`` and
+# ``site/`` from ``build``. They ship in a bundle (they are part of the
+# directory being transported) but are not data, so they must not make
+# ``status`` report drift or force a rebuild.
+_SUMS_NAME = "SHA256SUMS"
 _SITE_DIRNAME = "site"
 _MEDIA_TOP = "media"
 
@@ -308,7 +309,7 @@ def is_fingerprinted(rel: PurePosixPath) -> bool:
     stat signature (the freshness checks), a narrower set than
     :func:`is_source_path`, which decides bundle membership.
 
-    ``FIXITY.sha256`` and a ``site/`` subtree are excluded where longecho
+    ``SHA256SUMS`` and a ``site/`` subtree are excluded where longecho
     writes them: at the archive root and at the root of every container
     directory (one level down, so ``coll/site/``). Under ``media/`` they are
     ordinary files and count.
@@ -323,7 +324,7 @@ def is_fingerprinted(rel: PurePosixPath) -> bool:
         if len(parts) <= depth:
             break
         name = parts[depth]
-        generated_file = len(parts) == depth + 1 and name == _FIXITY_NAME
+        generated_file = len(parts) == depth + 1 and name == _SUMS_NAME
         generated_site = len(parts) > depth + 1 and name == _SITE_DIRNAME
         if generated_file or generated_site:
             return False

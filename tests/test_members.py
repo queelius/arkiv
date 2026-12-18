@@ -353,7 +353,7 @@ def previous_archive(root: Path) -> Path:
     write(root / "media/old/y.png")
     write(root / "notes.pdf")
     write(root / "NOTES.txt")
-    write(root / "FIXITY.sha256")
+    write(root / "SHA256SUMS")
     write(root / "site/index.html")
     return root
 
@@ -417,7 +417,7 @@ def test_write_directory_prunes_and_removes_empty_media_dirs(tmp_path):
     assert not (target / "media/old").exists()
     assert (target / "media/x.png").read_bytes() == b"new"
     assert (target / "a.jsonl").read_bytes() == b"{}\n"
-    for kept in ("notes.pdf", "NOTES.txt", "FIXITY.sha256", "site/index.html"):
+    for kept in ("notes.pdf", "NOTES.txt", "SHA256SUMS", "site/index.html"):
         assert (target / kept).exists(), kept
     assert not list(target.rglob(".arkiv-*"))
 

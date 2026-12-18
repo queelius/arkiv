@@ -406,7 +406,7 @@ def test_reexport_keeps_user_files(tmp_path):
         datetime=STAMP,
     )
     (src / "NOTES.txt").write_text("mine")
-    (src / "FIXITY.sha256").write_text("stale")
+    (src / "SHA256SUMS").write_text("stale")
     (src / "site").mkdir()
     (src / "site" / "index.html").write_text("<html>")
     (src / "notes.pdf").write_bytes(b"%PDF")
@@ -430,7 +430,7 @@ def test_reexport_keeps_user_files(tmp_path):
     assert (src / "media" / "keep.png").exists()
     assert not (src / "media" / "drop.png").exists()
     assert (src / "NOTES.txt").read_text() == "mine"
-    assert (src / "FIXITY.sha256").read_text() == "stale"
+    assert (src / "SHA256SUMS").read_text() == "stale"
     assert (src / "site" / "index.html").read_text() == "<html>"
     assert (src / "notes.pdf").read_bytes() == b"%PDF"
     assert [e["path"] for e in readme(src)[0]["contents"]] == [

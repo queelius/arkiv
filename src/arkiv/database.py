@@ -64,7 +64,7 @@ def _source_fingerprint(source_dir: Union[str, Path]) -> str:
 
     SHA-256 over each fingerprinted source file's relative path and its own
     content hash, in sorted path order. Two directories with identical
-    canonical files (regardless of the derived .db, ``FIXITY.sha256`` or
+    canonical files (regardless of the derived .db, ``SHA256SUMS`` or
     ``site/``) produce the same fingerprint.
     """
     h = hashlib.sha256()

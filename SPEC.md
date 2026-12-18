@@ -231,11 +231,11 @@ A bundle is the directory form packed as `.zip` (DEFLATE) or `.tar.gz` (also `.t
 
 ### Files other tools add
 
-Some files in an archive are not records and not written by arkiv. `FIXITY.sha256` at an archive root (from longecho fixity) and a `site/` directory (from a viewer or `longecho build`) are the known ones.
+Some files in an archive are not records and not written by arkiv. `SHA256SUMS` at an archive root (a checksum list from `longecho seal`, which `sha256sum -c` also reads) and a `site/` directory (from a viewer or `longecho build`) are the known ones.
 
 - They are not collections.
 - An existing archive directory is one whose README.md has frontmatter with a `contents` key (even an empty one). A directory with no README.md, or with a hand-written one without `contents`, holds no previous archive: a writer MUST NOT prune it, since nothing says which of its files are collections.
-- A writer that re-exports into an existing archive directory MAY delete the previous collection files it no longer writes (those the previous README listed, or the scan found), and MAY prune `media/` as described above. A previous container that is no longer written MAY lose its README.md and schema.yaml, but only when nothing else is left in it. Directories left empty by this pruning MAY be removed. It MUST NOT delete any other file. `site/`, `FIXITY.sha256`, a listed `notes.pdf`, and unlisted files all survive. A surviving `FIXITY.sha256` is then stale; regenerating it is the fixity tool's job.
+- A writer that re-exports into an existing archive directory MAY delete the previous collection files it no longer writes (those the previous README listed, or the scan found), and MAY prune `media/` as described above. A previous container that is no longer written MAY lose its README.md and schema.yaml, but only when nothing else is left in it. Directories left empty by this pruning MAY be removed. It MUST NOT delete any other file. `site/`, `SHA256SUMS`, a listed `notes.pdf`, and unlisted files all survive. A surviving `SHA256SUMS` then names files that changed or are gone. That is expected: `longecho verify` reports them, and `longecho seal --update` renews the list.
 
 ### Merging archives
 
@@ -619,7 +619,7 @@ The `_metadata` table holds the root README and bookkeeping:
 
 - `arkiv status DIR` compares a content fingerprint of `DIR` with the one stored at the last conversion, and reports unexported writes.
 - `arkiv query` and `arkiv mcp` on a directory (or a bare `.jsonl` file) use an auto-created database (`arkiv.db` inside the directory, `<stem>.db` beside the file) and rebuild it when the stored stat signature (paths, sizes, and modification times of the source files) no longer matches, which catches edits, deletions, and renames. A rebuild is refused while the database holds unexported writes.
-- Both checks ignore `FIXITY.sha256` and `site/` at the archive root and at the root of each container, so longecho's files never count as drift. Both still travel in bundles.
+- Both checks ignore `SHA256SUMS` and `site/` at the archive root and at the root of each container, so longecho's files never count as drift. Both still travel in bundles.
 
 ### Query safety
 
@@ -865,7 +865,7 @@ arkiv and longecho share a written contract, kept in two places that change toge
 5. **`schema.yaml` is optional and read loosely by longecho.** longecho may display it. It is never required for compliance, never validated, and a shape longecho does not recognize is ignored. Its shape is normative in arkiv ([1.4](#14-schemayaml-data-dictionary)).
 6. **Durable formats.** longecho's list is the definition (`longecho formats`, https://queelius.github.io/longecho/spec/). arkiv does not copy it. arkiv's tests check that every mimetype in `RECOMMENDED_MEDIA_MIMETYPES` passes `longecho.formats.is_durable_mimetype`. Writers keep `media/` at most two levels deep, since longecho does not inspect deeper directories that lack a README ([1.2](#media)).
 7. **Dependency direction.** Neither project requires the other at runtime. arkiv's tests depend on longecho: they assert that `Database.export()` and `write_archive`, flat and nested, produce directories where `longecho.check_compliance(path).compliant` holds and `.warnings` is empty.
-8. **Files longecho may add to an archive.** `FIXITY.sha256` at an archive root and `site/`. arkiv does not treat them as collections, does not delete them when re-exporting into the same directory, and leaves them out of its freshness checks ([1.2](#files-other-tools-add)).
+8. **Files longecho may add to an archive.** `SHA256SUMS` at an archive root (from `seal`) and `site/` (from `build`). arkiv does not treat them as collections, does not delete them when re-exporting into the same directory, and leaves them out of its freshness checks ([1.2](#files-other-tools-add)).
 
 The relationship is composition without coupling. arkiv does not depend on the longecho library or CLI, and longecho does not depend on arkiv. Each project would continue to function if the other disappeared. Their output interoperates because both treat the archive directory as the canonical form.
 

@@ -827,7 +827,7 @@ def stale_paths(target: Path, members: Mapping[str, Member]) -> StalePaths:
     files under ``media/`` (:func:`~arkiv.bundle.iter_media_files`) that are
     not members, and the stale containers are the previous container
     directories that hold no member. Every other file
-    (a listed ``notes.pdf``, ``FIXITY.sha256``, ``site/``) is user data and
+    (a listed ``notes.pdf``, ``SHA256SUMS``, ``site/``) is user data and
     never stale. An existing README that cannot be read raises
     ``ValueError`` (see :func:`previous_layout`).
     """
@@ -1247,7 +1247,8 @@ def write_archive(
     files that are no longer written are deleted, and
     ``media/`` ends up holding exactly ``media``. Every other file
     (``site/``, a listed ``notes.pdf``) is kept. A surviving
-    ``FIXITY.sha256`` is now stale; regenerating it is longecho's job.
+    ``SHA256SUMS`` now names changed files; ``longecho seal --update``
+    renews it.
 
     ``name``, ``description`` and ``generator`` must be non-empty strings,
     and ``name`` and ``generator`` one line. A :class:`Collection`'s

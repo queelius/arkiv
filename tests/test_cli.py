@@ -841,7 +841,7 @@ class TestAutoDbSignature:
 
         d = self._archive(tmp_path)
         before = _source_signature(d)
-        (d / "FIXITY.sha256").write_text("x\n")
+        (d / "SHA256SUMS").write_text("x\n")
         (d / "site").mkdir()
         (d / "site" / "index.html").write_text("<html></html>")
         assert _source_signature(d) == before

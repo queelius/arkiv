@@ -42,7 +42,7 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
   files) and `uri_scheme`.
 - Re-export into an existing directory: stale collection files are
   deleted and `media/` is pruned to the new set; `site/`,
-  `FIXITY.sha256`, listed and unlisted user files survive. Only a
+  `SHA256SUMS`, listed and unlisted user files survive. Only a
   directory whose README frontmatter has a `contents` key is an existing
   archive; a hand-written README is not, and nothing next to it is
   pruned.
@@ -123,7 +123,7 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
   sizes, modification times) instead of "any file newer than the db", so
   deletions, renames, and older-mtime replacements trigger a rebuild, and
   a bare `.jsonl` input is checked too.
-- `status` and the auto-db ignore `FIXITY.sha256` and `site/`, at the
+- `status` and the auto-db ignore `SHA256SUMS` and `site/`, at the
   root and at each container's root. Both still travel in bundles.
 - Bundle output (`arkiv convert db out/x.zip`) now creates missing parent
   directories, as a directory output does. A database output still
@@ -155,7 +155,7 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
   drops container READMEs.
 - C2: the auto-db is rebuilt after a source file is deleted, renamed, or
   replaced by an older one.
-- C3: adding `FIXITY.sha256` or touching `site/` no longer reports drift
+- C3: adding `SHA256SUMS` or touching `site/` no longer reports drift
   or forces a rebuild.
 - C4: a collection named `site` can no longer overwrite a viewer's
   `site/README.md`, and one named `media` is no longer imported as assets.
@@ -216,7 +216,7 @@ SPEC.md is now a format contract. The on-disk format is `arkiv_format:
   unexported `--writable` writes, the rebuild is refused with the export
   command; export first.
 - **`status` may report drift once** on a directory holding
-  `FIXITY.sha256` or `site/`, against a fingerprint stored by 0.4.1.
+  `SHA256SUMS` or `site/`, against a fingerprint stored by 0.4.1.
   Convert again to record a new one.
 - **Export over an existing directory now deletes files.** In 0.4 it was
   additive. Stale collection files, media files not in the database, and

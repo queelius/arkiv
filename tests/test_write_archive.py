@@ -352,7 +352,7 @@ def test_reexport_keeps_user_files(tmp_path):
         media={"keep.png": b"k", "drop.png": b"d"},
     )
     (out / "NOTES.txt").write_text("mine")
-    (out / "FIXITY.sha256").write_text("stale")
+    (out / "SHA256SUMS").write_text("stale")
     (out / "site").mkdir()
     (out / "site" / "index.html").write_text("<html>")
     (out / "notes.pdf").write_bytes(b"%PDF")
@@ -369,7 +369,7 @@ def test_reexport_keeps_user_files(tmp_path):
     assert (out / "media" / "keep.png").exists()
     assert not (out / "media" / "drop.png").exists()
     assert (out / "NOTES.txt").read_text() == "mine"
-    assert (out / "FIXITY.sha256").read_text() == "stale"
+    assert (out / "SHA256SUMS").read_text() == "stale"
     assert (out / "site" / "index.html").read_text() == "<html>"
     assert (out / "notes.pdf").read_bytes() == b"%PDF"
     assert not [p for p in out.iterdir() if p.name.startswith(".arkiv-")]
